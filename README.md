@@ -1,0 +1,205 @@
+# logview
+
+一个用 [Blood](https://github.com/anomalyco/blood) 语言和它的 `pkg/ui` 写的轻量级日志查看器。
+几百 MB 的日志秒开、滚动流畅、全文件搜索不卡窗口；界面为中文，支持 CJK 等宽字体、选区复制、
+缩放、六套主题、边缘拖动改变窗口大小。
+
+(A small log viewer written in [Blood](https://github.com/anomalyco/blood) with `pkg/ui`. It
+opens multi-hundred-MB log files instantly, scrolls at a steady frame rate, and searches the
+whole file without freezing the window. The UI is in Chinese; CJK monospace faces, selection
+copy, zoom, six themes and drag-to-resize edges are all built in.)
+
+## Build and run
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC="$HOME/.local/blood-tools/bin/wgpu-clang"   # clang + wgpu-native for pkg/ui
+
+blood check                       # type/ownership check
+blood test                        # 28 tests, no GPU or window needed
+blood lint                        # 0 findings
+blood build logview.main -o ./logview
+
+./logview /var/log/syslog
+./logview --query ERROR /var/log/syslog
+./logview --size 1400x900 --theme 2 /var/log/syslog
+```
+
+Options:
+
+| Flag | Meaning |
+| --- | --- |
+| `--query TEXT` | Start with `TEXT` in the search field and scan for it immediately. |
+| `--size WxH` | Window size in points (default `1100x720`). |
+| `--theme N` | Start on theme `N` (0 Midnight, 1 Light, 2 Nord, 3 Gruvbox, 4 Solarized, 5 Monokai). |
+| `--font N` | Start on font `N` of the list below. |
+| `--zoom PT` | Starting font size in points (default `12.5`). |
+| `--panel NAME` | Open with a panel showing: `menu`, `settings`, `open`, `about`. Also freezes input, so it exists for headless screenshots. |
+| `--headless-render PNG --frames N` | Paint `N` frames offscreen and write a PNG (no window). |
+
+## What it does
+
+The layout is kate-like, top to bottom: **menu bar**, **log view**, **search field**,
+**match panel**, **status line**.
+
+- **Menu bar** (in Chinese, like the rest of the UI): `文件` (打开…, 重新载入, 退出), `编辑`
+  (复制选中行, 复制全部匹配, 清除选区), `视图` (放大, 缩小, 重置缩放, 下一个主题, 全屏),
+  `设置` (主题, 字体, 字号), `帮助` (关于 / 快捷键). Each menu drops a card over the window; a
+  scrim dims everything behind it and clicking the scrim or pressing `Esc` closes it. The menu
+  that is open keeps the accent colour, and the right end of the bar shows the current font
+  plus the 全屏 / 还原 toggle.
+- **Log view**: virtualized line list. Each frame declares only the rows that are on screen
+  (plus two of slack), so a 3-million-line file costs the same per frame as a 100-line one.
+  Line numbers are drawn in a right-aligned gutter sized to the largest line number.
+- **Search field**: type to search the raw bytes of the whole file. The scan runs in 8 MiB
+  chunks advanced once per frame, so a 400 MB file stays responsive while it scans and stops
+  early at 200 000 hit lines (the panel then says `(已达上限)`). `上一个` / `下一个` page the
+  log from the search row; `复制` copies the selected lines.
+- **Match panel**: one row per *line* that contains the query, with the line number and the
+  line's text. Click a row to scroll the log to that line and select it. The panel scrolls on
+  its own wheel. Its header reads `200 个匹配` (`(已达上限)` once the 200 000 cap is hit).
+- **Highlighting**: a hit line gets a faint full-width band and the log text turns bright;
+  every occurrence of the query inside a line gets an amber mark sized to the characters it
+  covers (counted in display columns, so UTF-8 text such as `处理完成` lines up).
+- **Selection and copy**: click a line to select it, Shift+click to extend, `Ctrl+A` for the
+  whole file. `Ctrl+C` (or Edit → Copy) puts the selected lines on the clipboard — the copy
+  is UTF-8, one line per row, with the trailing newline. `Edit → Copy all matches` copies
+  every hit line instead.
+- **Zoom**: `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, Ctrl + the wheel (two notches per point), or the
+  size row in Settings. The row height, the gutter, the mark rectangles and the hit panel all
+  follow the font size, from 8 to 28 points.
+- **Themes and fonts**: `设置` offers six palettes (Midnight, Light, Nord, Gruvbox, Solarized,
+  Monokai — the Light one also tells the native window chrome to go light) and seven monospace
+  families, CJK-capable ones first: Sarasa Mono SC, Noto Sans Mono CJK SC, Noto Sans Mono,
+  DejaVu Sans Mono, Liberation Mono, Ubuntu Mono, FreeMono. The size row is the same zoom as
+  the keys above.
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+F` | Focus the search field. |
+| `Ctrl+C` | Copy the selected line(s). |
+| `Ctrl+A` | Select the whole file. |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset. |
+| `PageUp` / `PageDown` | Move about one viewport. |
+| `Up` / `Down` | Move one row. |
+| `Home` / `End` | Jump to the top / bottom of the file. |
+| Shift+`Up` / Shift+`Down` | Shrink / grow the selection by one line. |
+| `F11` | Toggle full screen (also View → Full Screen). |
+| `Ctrl+Q` / `Esc` | Quit / close the open panel. |
+| Wheel | Scroll the log (over the log) or the matches (over the panel). |
+| Ctrl + Wheel | Zoom in / out. |
+| Drag the right / bottom edge | Resize the window. |
+| Click / Shift+click | Select a line / extend the selection. |
+
+`F11` (or the 全屏 button at the top right) toggles full screen. Leaving full screen asks for
+the pre-full-screen window size back: a Wayland compositor answers `unset_fullscreen` with
+`configure(0, 0)`, i.e. "pick your own size", which the toolkit shell leaves alone, so without
+the explicit `set_logical_size` the window would keep the full-screen viewport and look gone.
+
+The window is freely resizable. Because this GNOME/Wayland session exposes no
+`xdg-decoration` server, the window has no compositor frame to drag, so it draws its own
+resize grips: a 6pt invisible strip along the right edge and along the bottom edge, with three
+dots in the bottom-right corner as the "drag me" tell. Hovering one sets the resize cursor;
+dragging one asks the host for `start size + pointer delta`, clamped to 420×240 pt. Everything
+reflows with the window: the log view and the match panel split the remaining height and both
+recompute how many rows are on screen.
+
+### Chinese support
+
+The UI text is Chinese, and the log view handles CJK text properly:
+
+- The default face is a CJK monospace family (Sarasa Mono SC, then Noto Sans Mono CJK SC); it is
+  registered into `ui.FACE_USER` before the first frame, because the Linux text backend refuses
+  to overwrite a system slot such as `FACE_MONO`, and its built-in fallback has no CJK glyphs.
+- Column arithmetic counts **display columns**, not bytes: `doc.scalar_cols` maps East-Asian
+  Wide/Fullwidth, Hangul, Kana, fullwidth forms and emoji to 2 columns, combining marks and
+  zero-width joiners to 0. `doc.col_of` and the UI's `adv_cols` both use it, so a match mark
+  under `处理完成` covers exactly the four glyphs it matched and nothing gets clipped.
+
+## Performance
+
+Measured on a 400 MB / 3 149 321-line generated log on this machine (`/tmp/big.log`):
+
+| Step | Time |
+| --- | --- |
+| Open: mmap + build the line index with a 64-byte-at-a-time `mask64` sweep | **120 ms** |
+| Search `ERROR` → 200 000 hit lines (cap reached) | **73 ms** (15 chunks) |
+| Search `处理完成` → 200 000 hit lines | **37 ms** (3 chunks) |
+| Startup + 4 painted frames (headless render) | **0.21 s** |
+| Launch to idle, window mapped (`VmRSS` 537 MB) | **0.62 s** |
+
+Against `kate` (KDE 6 default editor) opening the same file, both measured as "launch to the
+point the process stops burning CPU" with the page cache warm:
+
+| | logview | kate |
+| --- | --- | --- |
+| Load to idle | **0.62 s** | 3.24 s |
+| `VmRSS` | **537 MB** | 1349 MB |
+| `VmPeak` | 1.3 GB | 2.5 GB |
+
+logview keeps the whole file mapped and never copies it (the RSS is the mapping's resident
+pages, not a heap copy); kate loads the file into its document buffer and builds an undo
+stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
+
+## How it works
+
+`doc.blood` (data layer) holds everything that touches the file:
+
+- `std.os.mmap_ro` maps the file read-only into a `std.ReadMap` — no copy, no read loop.
+- `Doc.index` sweeps the mapping once with `std.bytes.mask64`, so newlines are found 64 bytes
+  per step; `starts` is the byte offset of every line. A trailing newline ends the last line
+  instead of starting an empty one.
+- `Doc.line_bounds` / `Doc.line_text` slice a line out of the mapping and decode it lossily,
+  cutting on a UTF-8 scalar boundary so a pathological line cannot blow up the frame.
+- `Doc.start_search` / `Doc.search_step` scan for the query one chunk at a time. Each chunk
+  scans `query.len - 1` bytes past its end so a match straddling the boundary is still found,
+  and hits are recorded as line indexes (`hits` is unique and ascending, so `Doc.is_hit_line`
+  is one binary search).
+- `Doc.selection` folds the two ends of the selection (`cur_line`, `sel_to`) into an ordered
+  inclusive range, so a click, a Shift+click and a Ctrl+A all mean the same thing to `copy_text`.
+- `list_window` + `clamp_scroll` turn a scroll offset into the rows to realize and the
+  anchor's top offset, which is what the `ui.ListAt` handed to `open_list` needs.
+
+`main.blood` (UI layer) is a single window:
+
+- `App` is `@derive(Copy)` and holds three `u64` handles (the document, the UI state, the
+  window host). Both the `Doc` and the `Ui` live in `std.hot` boxes because the doc owns
+  linear resources (`std.ReadMap`); `draw` and `on` take them out with `box_take`, use them,
+  and put them back with `box_put`. The host handle is what the clipboard, the font
+  registration and the native chrome theme go through.
+- Rows are drawn with `View.paint_rect` (bands, marks, selection) and `View.paint_text` (line
+  numbers, line text) on retained-node-free groups, so a frame with 40 visible rows emits 40
+  groups and no per-row retained nodes; `skip_text_measure` keeps the host out of the layout
+  path.
+- Text width is measured once per frame (`measure_text("0000000000", font) / 10`), which
+  gives the column width used for the gutter, the mark rectangles, and the row text extents.
+- Every overlay is one `ui.Style { overlay: true, blocks_input: true }` scrim that fills the
+  window, holds the centred card, and closes on a click; `Esc` closes it through a `View.key`
+  binding. The keys are declared inside the root scope, so an open overlay's modal backdrop
+  gates them.
+- A theme change calls `ui.WindowHost.set_theme(host, light)` so the native window chrome
+  follows the palette; a font change registers the family through `ui.WindowHost.font` (which
+  bumps the text-measure revision, so the layout reflows on the next frame).
+
+## Layout
+
+```
+~/Blood/logview/
+  package.blood     package manifest (deps: ui, ui.app, motion)
+  package.lock      locked dependency versions
+  doc.blood         data layer: mmap, line index, incremental search, windowing, selection
+  doc_tests.blood   7 data-layer tests
+  main.blood        UI layer: draw + messages, themes, fonts, shortcuts, CLI parsing
+  ui_tests.blood    21 UI tests driven by a headless ui.Scene
+  LICENSE           MIT
+  logview           built binary (git-ignored)
+```
+
+Tests run without a window or GPU:
+
+```sh
+blood test                                     # all 28
+blood test -k "straddles" --show-output        # one test
+```

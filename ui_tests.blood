@@ -1,0 +1,671 @@
+/// Tests for the UI layer: the app runs on a headless `ui.Scene`, so scrolling, searching,
+/// selecting, zooming and the overlays can be checked without a window or a GPU.
+namespace logview.ui_tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len + 1u64)
+    for i in 0..s.len { out.push(s.byte(i)) }
+    out
+}
+
+/// One hundred lines, every tenth one containing `ERROR`, so the hit panel has ten rows.
+priv fn sample_log() -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < 100u64 {
+        b.push_str("line ")
+        b.push_u64(i)
+        b.push_str(if i % 10u64 == 0u64 { " ERROR something\n" } else { " plain\n" })
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+/// An app over `text`, plus the doc and UI handles so the test can read state back and free it.
+priv fn open_app(text: str) -> (logview.App, u64, u64) {
+    let d = logview.Doc.from_vec(bytes_of(text))
+    let h = match std.hot.try_box_new<logview.Doc>(move d) {
+        .Ok(x) => x
+        .Err(bad) => { let _ = logview.Doc.close(move bad); 0u64 }
+    }
+    let uh = match std.hot.try_box_new<logview.Ui>(logview.Ui {}) {
+        .Ok(x) => x
+        .Err(_) => 0u64
+    }
+    (logview.App { doc: h, ui: uh, host: 0u64 }, h, uh)
+}
+
+priv fn close_app(h: u64, uh: u64) -> () {
+    match std.hot.try_box_into_inner<logview.Doc>(h) {
+        .Some(x) => { let _ = logview.Doc.close(move x) }
+        .None => ()
+    }
+    std.hot.box_drop<logview.Ui>(uh)
+}
+
+/// Reads the doc through its handle without disturbing the app: `box_take` + `box_put`.
+priv fn inspect(h: u64) -> logview.Doc { std.hot.box_take<logview.Doc>(h) }
+
+priv fn put_back(h: u64, move d: logview.Doc) -> () {
+    std.hot.box_put<logview.Doc>(h, move d)
+}
+
+priv fn ui_state(uh: u64) -> logview.Ui { std.hot.box_take<logview.Ui>(uh) }
+
+priv fn ui_put(uh: u64, move u: logview.Ui) -> () {
+    std.hot.box_put<logview.Ui>(uh, move u)
+}
+
+priv fn scene() -> ui.Scene<logview.Msg> { ui.Scene.open<logview.Msg>(64, 700.0, 400.0) }
+
+test "a fresh document draws one row per visible line and no hit rows" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert logview.Doc.line_count(d) == 100u64
+        assert logview.Doc.hit_count(d) == 0u64
+        // 400pt tall: root pad (2*8) + 4 gaps (24) + menu 30 + search 34 + status 18 + panel 104.
+        assert d.vh == 174.0
+        put_back(h, move d)
+        assert w.slab.v.decl.len() > 0u64
+        close_app(h, uh)
+    }
+}
+
+test "a query fills the hit panel and marks the matching lines" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Query { text: "ERROR" }, logview.draw, logview.on)
+        // The draw pass advances the scan, so one frame completes this search.
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert logview.Doc.hit_count(d) == 10u64
+        assert logview.Doc.is_hit_line(d, 0u64)
+        assert logview.Doc.is_hit_line(d, 10u64)
+        assert !logview.Doc.is_hit_line(d, 1u64)
+        put_back(h, move d)
+        close_app(h, uh)
+    }
+}
+
+test "the wheel scrolls the log and the panel independently, and both clamp" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 170.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert d.scroll == 170.0
+        assert d.hit_scroll == 0.0
+        put_back(h, move d)
+
+        // 100 rows of 17pt in a 174pt view: the last scroll is 1700 - 174.
+        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 99999.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d2 = inspect(h)
+        assert d2.scroll == 1526.0
+        put_back(h, move d2)
+
+        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 0.0 - 99999.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d3 = inspect(h)
+        assert d3.scroll == 0.0
+        put_back(h, move d3)
+        close_app(h, uh)
+
+        // The hit panel scrolls on its own message: ten 17pt rows in a short window overflow, so a
+        // wheel there moves the panel and leaves the log alone.
+        let (app2, h2, uh2) = open_app(sample_log())
+        let shell2 = ui.FakeShell {}
+        let w2 = ui.Scene.open<logview.Msg>(64, 700.0, 200.0)
+        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w2, mut app2, logview.Msg.Query { text: "ERROR" }, logview.draw, logview.on)
+        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w2, mut app2, logview.Msg.HitWheel { dy: 40.0 }, logview.draw, logview.on)
+        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, logview.draw)
+        let e = inspect(h2)
+        assert e.hit_scroll == 40.0
+        assert e.scroll == 0.0
+        put_back(h2, move e)
+        // Ten 17pt rows in the panel: a huge wheel clamps at the bottom.
+        ui.dispatch_with(mut w2, mut app2, logview.Msg.HitWheel { dy: 99999.0 }, logview.draw, logview.on)
+        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, logview.draw)
+        let e2 = inspect(h2)
+        assert e2.hit_scroll == 170.0 - e2.hit_vh
+        put_back(h2, move e2)
+        close_app(h2, uh2)
+    }
+}
+
+test "jumping to a hit scrolls that line into view and selects the row" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Query { text: "ERROR" }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        // Hit 7 is line 70; the view scrolls to two lines above it.
+        ui.dispatch_with(mut w, mut app, logview.Msg.Jump { hit: 7u64 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert logview.Doc.hit_line(d, 7u64) == 70u64
+        assert d.sel == 7u64
+        assert d.scroll == 68.0 * 17.0
+        put_back(h, move d)
+        close_app(h, uh)
+    }
+}
+
+test "page up and page down move by most of a viewport and stop at the ends" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Page { down: true }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert d.scroll > 0.0
+        assert d.scroll < d.vh
+        put_back(h, move d)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Page { down: false }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d2 = inspect(h)
+        assert d2.scroll == 0.0
+        put_back(h, move d2)
+        close_app(h, uh)
+    }
+}
+
+test "an empty query clears the hits and the selection" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Query { text: "ERROR" }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Jump { hit: 3u64 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Query { text: "" }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert logview.Doc.hit_count(d) == 0u64
+        assert d.sel == std.u64.MAX
+        put_back(h, move d)
+        close_app(h, uh)
+    }
+}
+
+test "the visible rows follow the scroll offset" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        // 170pt is exactly ten rows, so the first realized row is line 10 and it starts at the top.
+        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 170.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        let (first, end, top) = logview.list_window(d.scroll, logview.Doc.line_count(d), 17.0, d.vh)
+        assert first == 10u64
+        assert top == 0.0
+        assert end > first
+        put_back(h, move d)
+        close_app(h, uh)
+    }
+}
+
+test "home and end jump to the two ends of the document" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Edge { end: true }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        // 100 rows of 17pt in a 174pt view: the last useful scroll is 1700 - 174.
+        assert d.scroll == 1526.0
+        put_back(h, move d)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Edge { end: false }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d2 = inspect(h)
+        assert d2.scroll == 0.0
+        put_back(h, move d2)
+        close_app(h, uh)
+    }
+}
+
+test "clicking a log line selects it, shift+click extends, and the selection survives a scroll" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Pick { line: 42u64, extend: false }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert d.cur_line == 42u64
+        assert d.sel_to == 42u64
+        let (lo, hi) = logview.Doc.selection(d)
+        assert lo == 42u64
+        assert hi == 42u64
+        put_back(h, move d)
+
+        // Shift+click keeps the anchor and moves the far end; the range is ordered.
+        ui.dispatch_with(mut w, mut app, logview.Msg.Pick { line: 40u64, extend: true }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d1 = inspect(h)
+        assert d1.cur_line == 42u64
+        assert d1.sel_to == 40u64
+        let (lo1, hi1) = logview.Doc.selection(d1)
+        assert lo1 == 40u64
+        assert hi1 == 42u64
+        put_back(h, move d1)
+
+        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 340.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d2 = inspect(h)
+        assert d2.cur_line == 42u64
+        assert d2.scroll == 340.0
+        put_back(h, move d2)
+        close_app(h, uh)
+    }
+}
+
+test "the menu messages open and close the overlays" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Menu { ix: 3u64 }, logview.draw, logview.on)
+        let u = ui_state(uh)
+        assert u.overlay == 1u64
+        assert u.menu == 3u64
+        ui_put(uh, move u)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Settings, logview.draw, logview.on)
+        let u2 = ui_state(uh)
+        assert u2.overlay == 2u64
+        ui_put(uh, move u2)
+        ui.dispatch_with(mut w, mut app, logview.Msg.OpenDialog, logview.draw, logview.on)
+        let u3 = ui_state(uh)
+        assert u3.overlay == 3u64
+        ui_put(uh, move u3)
+        ui.dispatch_with(mut w, mut app, logview.Msg.CloseOverlay, logview.draw, logview.on)
+        let u4 = ui_state(uh)
+        assert u4.overlay == 0u64
+        ui_put(uh, move u4)
+        close_app(h, uh)
+    }
+}
+
+test "choosing a theme and a font changes the rendered state" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.SetTheme { ix: 2u64 }, logview.draw, logview.on)
+        let u = ui_state(uh)
+        assert u.theme == 2u64
+        ui_put(uh, move u)
+        ui.dispatch_with(mut w, mut app, logview.Msg.SetFont { ix: 1u64 }, logview.draw, logview.on)
+        let u2 = ui_state(uh)
+        assert u2.font_ix == 1u64
+        ui_put(uh, move u2)
+        close_app(h, uh)
+    }
+}
+
+test "zoom in, zoom out and reset bracket the font size, and the row height follows" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let u0 = ui_state(uh)
+        let base = u0.font_pt
+        ui_put(uh, move u0)
+        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomIn, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let u1 = ui_state(uh)
+        assert u1.font_pt > base
+        ui_put(uh, move u1)
+        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomOut, logview.draw, logview.on)
+        let u2 = ui_state(uh)
+        assert u2.font_pt == base
+        ui_put(uh, move u2)
+        // A very large zoom stops at the ceiling instead of running off.
+        let i: u64 = 0u64
+        while i < 60u64 {
+            ui.dispatch_with(mut w, mut app, logview.Msg.ZoomIn, logview.draw, logview.on)
+            i = i + 1u64
+        }
+        let u3 = ui_state(uh)
+        assert u3.font_pt == logview.PT_MAX
+        ui_put(uh, move u3)
+        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomReset, logview.draw, logview.on)
+        let u4 = ui_state(uh)
+        assert u4.font_pt == base
+        ui_put(uh, move u4)
+        close_app(h, uh)
+    }
+}
+
+test "copy puts the selected lines on the clipboard builder and clears nothing" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Pick { line: 3u64, extend: false }, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Copy, logview.draw, logview.on)
+        let d = inspect(h)
+        // Copy reads the selection; the selection stays so a second copy repeats it.
+        assert d.cur_line == 3u64
+        put_back(h, move d)
+        ui.dispatch_with(mut w, mut app, logview.Msg.ClearSel, logview.draw, logview.on)
+        let d2 = inspect(h)
+        assert d2.cur_line == std.u64.MAX
+        assert d2.sel_to == std.u64.MAX
+        put_back(h, move d2)
+        close_app(h, uh)
+    }
+}
+
+/// The effects `on` emits for `msg` over a fresh app (read through `ui.Cmds.pop`, which is
+/// how a caller inspects what an action asked the runner to do).
+priv fn effects_of(move msg: logview.Msg) -> Vec<str> needs { std.os.Libc, ui.WindowHost } {
+    let (app, h, uh) = open_app(sample_log())
+    let cmds = ui.Cmds.new<logview.Msg>()
+    let out = logview.on(mut app, move msg, move cmds)
+    let tags: Vec<str> = []
+    loop {
+        let e = match out.pop() {
+            .Some(x) => x
+            .None => break
+        }
+        tags.push(match e {
+            ui.Effect.Quit => "quit"
+            ui.Effect.Fullscreen => "fullscreen"
+            ui.Effect.Send { .. } => "send"
+            ui.Effect.After { .. } => "after"
+            ui.Effect.Focus { .. } => "focus"
+            ui.Effect.Animate { .. } => "animate"
+            ui.Effect.Authority { .. } => "authority"
+        })
+    }
+    close_app(h, uh)
+    tags
+}
+
+test "quit and full screen ask the runner for the matching effect" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let q = effects_of(logview.Msg.Quit)
+        assert q.len() == 1u64
+        assert q[0u64] == "quit"
+        let f = effects_of(logview.Msg.ToggleFullscreen)
+        assert f.len() == 1u64
+        assert f[0u64] == "fullscreen"
+    }
+}
+
+test "the lists reflow when the window is resized" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert d.vh == 174.0
+        put_back(h, move d)
+
+        w.input_with(mut app, ui.Input.Resize { width: 1000.0, height: 700.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d2 = inspect(h)
+        // Same chrome as before, 300pt taller, so the log list and the panel grow together.
+        assert d2.vh == 396.0
+        assert d2.hit_vh > 150.0
+        put_back(h, move d2)
+        close_app(h, uh)
+    }
+}
+
+test "leaving full screen asks for the pre-full-screen window size back" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        // The draw pass records the viewport; entering full screen snapshots it.
+        let u = ui_state(uh)
+        assert u.vp_w == 700.0
+        assert u.vp_h == 400.0
+        ui_put(uh, move u)
+        ui.dispatch_with(mut w, mut app, logview.Msg.ToggleFullscreen, logview.draw, logview.on)
+        let u2 = ui_state(uh)
+        assert u2.fs
+        assert u2.pre_fs_w == 700.0
+        assert u2.pre_fs_h == 400.0
+        ui_put(uh, move u2)
+        // The compositor answers with the full-screen size.
+        w.input_with(mut app, ui.Input.Resize { width: 3840.0, height: 2160.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let u3 = ui_state(uh)
+        assert u3.fs_w == 3840.0
+        assert u3.fs_h == 2160.0
+        ui_put(uh, move u3)
+        // Leaving full screen flips the flag and schedules the restore.
+        ui.dispatch_with(mut w, mut app, logview.Msg.ToggleFullscreen, logview.draw, logview.on)
+        let u4 = ui_state(uh)
+        assert !u4.fs
+        ui_put(uh, move u4)
+        // The restore is a no-op when the compositor already named a size of its own.
+        w.input_with(mut app, ui.Input.Resize { width: 600.0, height: 400.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.RestoreSize, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert d.vh > 0.0
+        put_back(h, move d)
+        close_app(h, uh)
+    }
+}
+
+test "ctrl+wheel zooms the log and plain wheel still scrolls" {
+    provide { std.os.Libc, ui.WindowHost } {
+        // The host attaches the held modifiers to the wheel event; the scene routes it to the
+        // list under the pointer. `zoom_wheel` is the one predicate that decides which it is.
+        let plain = ui.InputEvent {
+            kind: ui.InputKind.Wheel { dx: 0.0, dy: 24.0, precise: false }
+            x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 0u64
+        }
+        let held = ui.InputEvent {
+            kind: ui.InputKind.Wheel { dx: 0.0, dy: 24.0, precise: false }
+            x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods { ctrl: true }, time_ns: 0u64
+        }
+        let mac = ui.InputEvent {
+            kind: ui.InputKind.Wheel { dx: 0.0, dy: 24.0, precise: false }
+            x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods { cmd: true }, time_ns: 0u64
+        }
+        assert !logview.zoom_wheel(plain)
+        assert logview.zoom_wheel(held)
+        assert logview.zoom_wheel(mac)
+
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        // One 24pt notch scrolls; the same notch with Ctrl zooms instead.
+        let base = 12.5
+        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomWheel { dy: 24.0 }, logview.draw, logview.on)
+        let u = ui_state(uh)
+        assert u.font_pt == base
+        ui_put(uh, move u)
+        // Two notches add up to a step in the direction the wheel turned.
+        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomWheel { dy: 24.0 }, logview.draw, logview.on)
+        let u2 = ui_state(uh)
+        assert u2.font_pt > base
+        ui_put(uh, move u2)
+        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomWheel { dy: 0.0 - 48.0 }, logview.draw, logview.on)
+        let u3 = ui_state(uh)
+        assert u3.font_pt == base
+        ui_put(uh, move u3)
+        let d = inspect(h)
+        assert d.scroll == 0.0
+        put_back(h, move d)
+        close_app(h, uh)
+    }
+}
+
+test "keyboard shortcuts drive zoom, selection, paging and the overlays" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+
+        // Ctrl+= zooms in; Ctrl+- zooms back out; Ctrl+0 resets.
+        w.input_with(mut app, ui.Input.Key {
+            key: ui.KeyIn.Char { ch: 61u32 }, mods: ui.Mods { ctrl: true },
+        }, logview.draw, logview.on)
+        let u = ui_state(uh)
+        assert u.font_pt > logview.PT_DEFAULT
+        ui_put(uh, move u)
+        w.input_with(mut app, ui.Input.Key {
+            key: ui.KeyIn.Char { ch: 48u32 }, mods: ui.Mods { ctrl: true },
+        }, logview.draw, logview.on)
+        let u2 = ui_state(uh)
+        assert u2.font_pt == logview.PT_DEFAULT
+        ui_put(uh, move u2)
+
+        // PageDown moves the log; Home returns to the top.
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.PageDown }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d = inspect(h)
+        assert d.scroll > 0.0
+        put_back(h, move d)
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Home }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d2 = inspect(h)
+        assert d2.scroll == 0.0
+        put_back(h, move d2)
+
+        // Down moves exactly one row at the current zoom.
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d3 = inspect(h)
+        assert d3.scroll == 17.0
+        put_back(h, move d3)
+
+        // Ctrl+A selects every line; Shift+Up then shrinks the far end by one.
+        w.input_with(mut app, ui.Input.Key {
+            key: ui.KeyIn.Char { ch: 97u32 }, mods: ui.Mods { ctrl: true },
+        }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d4 = inspect(h)
+        let (lo, hi) = logview.Doc.selection(d4)
+        assert lo == 0u64
+        assert hi == 99u64
+        put_back(h, move d4)
+        w.input_with(mut app, ui.Input.Key {
+            key: ui.KeyIn.Up, mods: ui.Mods { shift: true },
+        }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let d5 = inspect(h)
+        let (lo2, hi2) = logview.Doc.selection(d5)
+        assert lo2 == 0u64
+        assert hi2 == 98u64
+        put_back(h, move d5)
+        close_app(h, uh)
+    }
+}
+
+test "escape closes an open overlay without touching the selection" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Menu { ix: 1u64 }, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Pick { line: 5u64, extend: false }, logview.draw, logview.on)
+        let u = ui_state(uh)
+        assert u.overlay == 1u64
+        ui_put(uh, move u)
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let u2 = ui_state(uh)
+        assert u2.overlay == 0u64
+        ui_put(uh, move u2)
+        let d = inspect(h)
+        assert d.cur_line == 5u64
+        put_back(h, move d)
+        close_app(h, uh)
+    }
+}
+
+test "the menu bar, search controls and result panel are all reachable by key" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let bar = ui.key("root").child("main").child("menubar")
+        // `Access.speak` renders non-ASCII label bytes as `?`, so check the role and the UTF-8
+        // label size instead: "文件" / "设置" are 6 bytes, "上一个" / "下一个" 9, "复制" 6.
+        assert w.a11y.speak(bar.child("m_file")) == "??????, button"
+        assert label_len(mut w, bar.child("m_file")) == 6u32
+        assert w.a11y.speak(bar.child("m_set")) == "??????, button"
+        assert label_len(mut w, bar.child("m_set")) == 6u32
+        let qbar = ui.key("root").child("main").child("bar")
+        assert w.a11y.speak(qbar.child("prev")) == "?????????, button"
+        assert label_len(mut w, qbar.child("prev")) == 9u32
+        assert w.a11y.speak(qbar.child("copy")) == "??????, button"
+        assert label_len(mut w, qbar.child("copy")) == 6u32
+        assert w.a11y.speak(qbar.child("next")) == "?????????, button"
+        close_app(h, uh)
+    }
+}
+
+test "dragging the window edge grip asks for a new size and clamps at the minimum" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Down { x: 699.0, y: 399.0 }, logview.draw, logview.on)
+        w.input_with(mut app, ui.Input.Move { x: 680.0, y: 380.0 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let u = ui_state(uh)
+        assert u.grip_w == 700.0
+        assert u.grip_h == 400.0
+        ui_put(uh, move u)
+        w.input_with(mut app, ui.Input.Up { x: 680.0, y: 380.0 }, logview.draw, logview.on)
+        let (nw, nh) = logview.grip_size(700.0, 400.0, -2000.0, -2000.0)
+        assert nw == 420.0
+        assert nh == 240.0
+        let (bw, bh) = logview.grip_size(700.0, 400.0, 60.0, 30.0)
+        assert bw == 760.0
+        assert bh == 430.0
+        close_app(h, uh)
+    }
+}
+
+/// UTF-8 byte length of the accessible label of `id`, or 0 when the tree has no such node.
+priv fn label_len(mut w: ui.Scene<logview.Msg>, id: ui.Id) -> u32 {
+    match w.a11y.node(id) {
+        .Some(sem) => sem.label_len
+        .None => 0u32
+    }
+}

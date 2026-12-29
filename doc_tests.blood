@@ -1,0 +1,144 @@
+/// Tests for the data layer: line indexing, windowing, and incremental search.
+namespace logview.doc_tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len + 1u64)
+    for i in 0..s.len { out.push(s.byte(i)) }
+    out
+}
+
+priv fn doc_of(s: str) -> logview.Doc { logview.Doc.from_vec(bytes_of(s)) }
+
+/// Releases a document built by `doc_of` (its mapping is linear, so every test must consume it).
+priv fn done(move d: logview.Doc) -> () {
+    let _ = logview.Doc.close(move d)
+}
+
+/// Runs the incremental scan to completion, counting how many chunks it needed.
+priv fn full_search(mut d: logview.Doc, move q: str) -> u64 {
+    let _ = logview.Doc.start_search(mut d, move q, true)
+    let n: u64 = 0u64
+    while logview.Doc.search_step(mut d) { n = n + 1u64 }
+    n
+}
+
+test "index counts lines and ignores the trailing newline" {
+    let a = doc_of("one\ntwo\nthree\n")
+    assert logview.Doc.line_count(a) == 3u64
+    done(move a)
+    let b = doc_of("no trailing newline")
+    assert logview.Doc.line_count(b) == 1u64
+    done(move b)
+    let c = doc_of("")
+    assert logview.Doc.line_count(c) == 0u64
+    done(move c)
+    let e = doc_of("a\n\nb\n")
+    assert logview.Doc.line_count(e) == 3u64
+    assert logview.Doc.line_text(e, 1u64, 64u64) == ""
+    done(move e)
+}
+
+test "line_text strips CRLF and cuts on a UTF-8 boundary" {
+    let d = doc_of("alpha\r\nbeta\n")
+    assert logview.Doc.line_count(d) == 2u64
+    assert logview.Doc.line_text(d, 0u64, 64u64) == "alpha"
+    assert logview.Doc.line_text(d, 1u64, 64u64) == "beta"
+    // "中" is 3 bytes: a 2-byte cap must not split it.
+    let u = doc_of("中中\n")
+    let t = logview.Doc.line_text(u, 0u64, 2u64)
+    assert t.len() == 0u64
+    let t2 = logview.Doc.line_text(u, 0u64, 3u64)
+    assert t2.len() == 3u64
+    done(move d)
+    done(move u)
+}
+
+test "a search whose match straddles a chunk edge is still found" {
+    // Pad so the query starts just before the 8 MiB chunk boundary.
+    let pad: u64 = logview.CHUNK_FOR_TEST - 3u64
+    let src = std.text.Builder.new()
+    src.push_str("head\n")
+    let b: u64 = 5u64
+    let fill = std.text.Builder.new()
+    while fill.len() + 64u64 <= pad - b { fill.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n") }
+    while fill.len() + 1u64 < pad - b { fill.push_str("x") }
+    src.push_str(fill.finish())
+    src.push_str("ERROR straddles the edge\ntail\n")
+    let d = doc_of(src.finish())
+    let chunks = full_search(mut d, "ERROR")
+    assert chunks >= 1u64
+    assert logview.Doc.hit_count(d) == 1u64
+    // Line 0 is "head", then the filler lines; the padded line with the query is the last
+    // but one, and its match starts 3 bytes before the first chunk boundary.
+    let hit = logview.Doc.hit_line(d, 0u64)
+    assert hit == logview.Doc.line_count(d) - 2u64
+    assert logview.Doc.is_hit_line(d, hit)
+    assert !logview.Doc.is_hit_line(d, 0u64)
+    done(move d)
+}
+
+test "hits are unique ascending line indexes even with several matches per line" {
+    let d = doc_of("aa ERROR ERROR\nbb\nERROR ERROR ERROR\ncc\nERROR\n")
+    let _ = full_search(mut d, "ERROR")
+    assert logview.Doc.hit_count(d) == 3u64
+    assert logview.Doc.hit_line(d, 0u64) == 0u64
+    assert logview.Doc.hit_line(d, 1u64) == 2u64
+    assert logview.Doc.hit_line(d, 2u64) == 4u64
+    assert logview.Doc.is_hit_line(d, 4u64)
+    assert !logview.Doc.is_hit_line(d, 3u64)
+    done(move d)
+}
+
+test "an empty query clears the hits and scans nothing" {
+    let d = doc_of("ERROR ERROR\n")
+    let _ = full_search(mut d, "ERROR")
+    assert logview.Doc.hit_count(d) == 1u64
+    let _ = logview.Doc.start_search(mut d, "", true)
+    assert logview.Doc.hit_count(d) == 0u64
+    assert !logview.Doc.search_step(mut d)
+    assert !logview.Doc.is_hit_line(d, 0u64)
+    done(move d)
+}
+
+test "list_window covers the viewport and clamps the scroll" {
+    // 100 rows of 10pt in a 50pt view: at most 7 rows realised, scroll clamped to 950.
+    assert logview.clamp_scroll(-20.0, 100u64, 10.0, 50.0) == 0.0
+    assert logview.clamp_scroll(5000.0, 100u64, 10.0, 50.0) == 950.0
+    let (f, e, top) = logview.list_window(0.0, 100u64, 10.0, 50.0)
+    assert f == 0u64
+    assert e == 7u64
+    assert top == 0.0
+    // Half a row scrolled off: the anchor row starts above the viewport top.
+    let (f2, e2, top2) = logview.list_window(45.0, 100u64, 10.0, 50.0)
+    assert f2 == 4u64
+    assert e2 == 11u64
+    assert top2 < 0.0
+    // At the bottom the window is full and ends exactly at the last row.
+    let (f3, e3, t3) = logview.list_window(950.0, 100u64, 10.0, 50.0)
+    assert f3 == 95u64
+    assert e3 == 100u64
+    assert t3 == 0.0
+    // A document shorter than the view realises only what exists.
+    let (f4, e4, _t4) = logview.list_window(0.0, 3u64, 10.0, 50.0)
+    assert f4 == 0u64
+    assert e4 == 3u64
+    // An empty document realises nothing.
+    let (f5, e5, _t5) = logview.list_window(0.0, 0u64, 10.0, 50.0)
+    assert f5 == 0u64
+    assert e5 == 0u64
+}
+
+test "col_of counts display columns, not bytes" {
+    assert logview.col_of("abc", 3u64) == 3u64
+    // "中" is 3 UTF-8 bytes and two monospace cells.
+    assert logview.col_of("中", 3u64) == 2u64
+    assert logview.col_of("a中b", 5u64) == 4u64
+    assert logview.col_of("", 0u64) == 0u64
+    // Hangul, kana and fullwidth punctuation are wide too; the emoji plane is wide.
+    assert logview.col_of("한", 3u64) == 2u64
+    assert logview.col_of("あ", 3u64) == 2u64
+    assert logview.col_of("Ａ", 3u64) == 2u64
+    assert logview.col_of("🎉", 4u64) == 2u64
+    // A combining accent adds no cell of its own: "e" + U+0301 is 3 bytes, one cell.
+    assert logview.col_of("é", 3u64) == 1u64
+}

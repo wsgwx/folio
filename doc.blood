@@ -1,0 +1,309 @@
+/// Data layer for `logview`: a read-only mmap of a log file, its line index, and an
+/// incremental substring search over the raw bytes. Everything here is plain data plus
+/// `std.bytes` scans, so opening hundreds of MB is a single mmap plus one SIMD sweep.
+namespace logview
+
+/// Bytes of file scanned per search tick, so a multi-GB file stays interactive.
+pub const SEARCH_CHUNK: u64 = 8u64 * 1024u64 * 1024u64
+/// Bytes per chunk, under the name tests use.
+pub const CHUNK_FOR_TEST: u64 = SEARCH_CHUNK
+/// Cap on recorded hit lines: past this the panel keeps the first matches and says so.
+pub const MAX_HITS: u64 = 200_000u64
+
+pub struct Doc {
+    map: std.ReadMap
+    /// Path the mapping came from (shown in the window's status line).
+    path: str = ""
+    /// Size of the mapped file in bytes.
+    size: u64 = 0u64
+    /// Byte offset where each line starts; `size` lines when the file ends in a newline.
+    starts: Vec<u64> = []
+    query: str = ""
+    /// True while a search still has unscanned bytes left.
+    scanning: bool = false
+    scan_pos: u64 = 0u64
+    /// Line cursor for `scan_pos`, advanced monotonically as hits come in order.
+    scan_line: u64 = 0u64
+    /// Line index of each hit line (unique, ascending).
+    hits: Vec<u64> = []
+    hit_truncated: bool = false
+    /// One-line summary for the status bar, rebuilt only when the search state changes.
+    status: str = "空"
+    /// Log viewport scroll, in points of content.
+    scroll: f32 = 0.0
+    /// Hit panel scroll, in points of content.
+    hit_scroll: f32 = 0.0
+    /// Last known viewport height of each list, in points.
+    vh: f32 = 0.0
+    hit_vh: f32 = 0.0
+    /// Index into `hits` of the hit the user last jumped to, or `u64.MAX` for none.
+    sel: u64 = std.u64.MAX
+    /// Line the user last clicked, or `u64.MAX` for none; the anchor of a selection.
+    cur_line: u64 = std.u64.MAX
+    /// Far end of the selected range, or `u64.MAX` for none. `cur_line..=sel_to` is selected
+    /// (either order), so a plain click leaves the two equal and a Shift+click extends.
+    sel_to: u64 = std.u64.MAX
+}
+
+/// Maps `path` read-only and builds the line index. A missing or unreadable file yields an
+/// empty document instead of failing the app.
+pub fn Doc.load(path: str) -> Doc needs { std.os.Libc } {
+    // No file argument: an empty document, so the window still opens and shows the chrome.
+    if path.len() == 0u64 { return Doc.from_vec(Vec.with_capacity<u8>(0u64)) }
+    let map: std.ReadMap = try {
+        std.os.mmap_ro(path)?
+    } catch {
+        std.os.Errno { .. } => std.ReadMap.empty()
+    }
+    let d = Doc { map, path: path.clone() }
+    Doc.index(mut d)
+    Doc.refresh_status(mut d)
+    d
+}
+
+/// Builds a document over bytes already in memory (used by tests, and by any caller that
+/// loaded its own copy instead of mapping a path).
+pub fn Doc.from_vec(bytes: Vec<u8>) -> Doc {
+    let d = Doc { map: std.ReadMap.from_vec(bytes), path: "" }
+    Doc.index(mut d)
+    Doc.refresh_status(mut d)
+    d
+}
+
+/// Releases the mapping. Call once, after the UI loop ends.
+pub fn Doc.close(move d: Doc) -> bool {
+    let Doc { map, .. } = d
+    try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn Doc.line_count(d: Doc) -> u64 { d.starts.len() }
+
+pub fn Doc.hit_count(d: Doc) -> u64 { d.hits.len() }
+
+pub fn Doc.hit_line(d: Doc, r: u64) -> u64 {
+    if r < d.hits.len() { d.hits[r] } else { 0u64 }
+}
+
+/// Sweeps the whole mapping once, recording every line start. `mask64` tests 64 bytes per
+/// step; a 400 MB file indexes in ~0.1 s. Each recorded start is one past a `'\n'`.
+fn Doc.index(mut d: Doc) -> () {
+    let raw: [u8] = d.map.view_of()
+    let n = raw.len
+    d.size = n
+    if n == 0u64 { return () }
+    d.starts.push(0u64)
+    let pos: u64 = 0u64
+    while pos + 64u64 <= n {
+        let mm = std.bytes.mask64(raw, pos, '\n')
+        while mm != 0u64 {
+            d.starts.push(pos + mm.trailing_zeros() + 1u64)
+            mm = mm & (mm - 1u64)
+        }
+        pos = pos + 64u64
+    }
+    while pos < n {
+        if raw[pos] == '\n' { d.starts.push(pos + 1u64) }
+        pos = pos + 1u64
+    }
+    // A trailing newline ends the last line rather than starting an empty one.
+    let ln = d.starts.len()
+    if ln > 0u64 && d.starts[ln - 1u64] == n { d.starts.truncate(ln - 1u64) }
+}
+
+/// Byte range `[lo, hi)` of line `r`'s text, without the line terminator or a `'\r'`.
+fn Doc.line_bounds(d: Doc, r: u64) -> (u64, u64) {
+    if r >= d.starts.len() { return (0u64, 0u64) }
+    let lo = d.starts[r]
+    let raw: [u8] = d.map.view_of()
+    // Interior lines end at the byte before the next line's start; the last line ends at the
+    // end of the file, minus its own terminator when the file does end in a newline.
+    let hi = if r + 1u64 < d.starts.len() {
+        d.starts[r + 1u64] - 1u64
+    } else if d.size > lo && raw[d.size - 1u64] == '\n' {
+        d.size - 1u64
+    } else {
+        d.size
+    }
+    if hi <= lo { return (lo, lo) }
+    if raw[hi - 1u64] == '\r' { (lo, hi - 1u64) } else { (lo, hi) }
+}
+
+/// Line `r`'s text, decoded lossily and cut at `max_bytes` on a UTF-8 scalar boundary so a
+/// pathological line cannot blow up the frame's text buffer.
+pub fn Doc.line_text(d: Doc, r: u64, max_bytes: u64) -> str {
+    let (lo, hi) = d.line_bounds(r)
+    if hi <= lo { return "" }
+    let raw: [u8] = d.map.view_of()
+    let e = if hi - lo > max_bytes { lo + max_bytes } else { hi }
+    let sl = raw[lo..e]
+    let safe = std.bytes.utf8_safe_prefix_len(sl, sl.len)
+    std.text.from_utf8_lossy(sl[0u64..safe])
+}
+
+/// Clears the hit list and prepares to scan for `q` (an empty query clears only).
+pub fn Doc.start_search(mut d: Doc, move q: str, starts_search: bool) -> bool {
+    d.query = q
+    d.hits.clear()
+    d.hit_truncated = false
+    d.scan_pos = 0u64
+    d.scan_line = 0u64
+    d.scanning = starts_search && d.query.len() > 0u64 && d.starts.len() > 0u64
+    Doc.refresh_status(mut d)
+    d.scanning
+}
+
+/// Scans at most one chunk of the file for the current query. Returns true when more bytes
+/// remain, so the caller can schedule another tick without blocking the frame.
+pub fn Doc.search_step(mut d: Doc) -> bool {
+    if !d.scanning { return false }
+    let raw: [u8] = d.map.view_of()
+    let n = d.size
+    let qb: [u8] = d.query
+    let m = qb.len()
+    if n == 0u64 || m == 0u64 || d.scan_pos >= n {
+        d.scanning = false
+        Doc.refresh_status(mut d)
+        return false
+    }
+    let end = if d.scan_pos + SEARCH_CHUNK < n { d.scan_pos + SEARCH_CHUNK } else { n }
+    // A match starting before `end` ends at most `m - 1` bytes past it; scan that far so a
+    // match straddling the chunk edge is not missed, then record only matches starting < end.
+    let lim = if end + m - 1u64 < n { end + m - 1u64 } else { n }
+    let mut_pos = d.scan_pos
+    loop {
+        if mut_pos >= end || d.hits.len() >= MAX_HITS { break () }
+        let f = std.bytes.find(raw, mut_pos, lim, qb)
+        if f >= lim || f >= end { break () }
+        // Advance the line cursor to the line containing `f`.
+        loop {
+            let ln = d.starts.len()
+            if d.scan_line + 1u64 >= ln || d.starts[d.scan_line + 1u64] > f { break () }
+            d.scan_line = d.scan_line + 1u64
+        }
+        let hl = d.hits.len()
+        if hl == 0u64 || d.hits[hl - 1u64] != d.scan_line { d.hits.push(d.scan_line) }
+        mut_pos = f + 1u64
+    }
+    d.scan_pos = end
+    if d.scan_pos >= n || d.hits.len() >= MAX_HITS {
+        d.hit_truncated = d.hits.len() >= MAX_HITS && d.scan_pos < n
+        d.scanning = false
+    }
+    Doc.refresh_status(mut d)
+    d.scanning
+}
+
+fn Doc.refresh_status(mut d: Doc) {
+    let b = std.text.Builder.new()
+    b.push_u64(d.starts.len())
+    b.push_str(" 行  |  ")
+    b.push_str(if d.query.len() == 0u64 { "未搜索" } else { d.query })
+    b.push_str("  →  ")
+    b.push_u64(d.hits.len())
+    b.push_str(" 个匹配")
+    if d.scanning { b.push_str(" (搜索中)") }
+    if d.hit_truncated { b.push_str(" (已达上限)") }
+    d.status = b.finish()
+}
+
+/// Whether line `r` contains a match: one binary search on the ascending `hits`.
+pub fn Doc.is_hit_line(d: Doc, r: u64) -> bool {
+    let n = d.hits.len()
+    if n == 0u64 { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    loop {
+        if lo >= hi { break false }
+        let mid = lo + (hi - lo) / 2u64
+        let v = d.hits[mid]
+        if v == r { break true }
+        if v < r { lo = mid + 1u64 } else { hi = mid }
+    }
+}
+
+/// The selected line range as an inclusive `(lo, hi)`, or `(u64.MAX, 0)` when nothing is
+/// selected. A selection whose ends are equal is a single line; either order is accepted.
+pub fn Doc.selection(d: Doc) -> (u64, u64) {
+    if d.cur_line == std.u64.MAX || d.sel_to == std.u64.MAX { return (std.u64.MAX, 0u64) }
+    if d.cur_line <= d.sel_to { (d.cur_line, d.sel_to) } else { (d.sel_to, d.cur_line) }
+}
+
+/// Clamps `scroll` into `[0, total - view]` where `total` is `rows * row_h`.
+pub fn clamp_scroll(scroll: f32, rows: u64, row_h: f32, view: f32) -> f32 {
+    let total = rows.to_f32() * row_h
+    let most = total - view
+    if most <= 0.0 { return 0.0 }
+    if scroll < 0.0 { return 0.0 }
+    if scroll > most { return most }
+    scroll
+}
+
+/// The rows of a fixed-height virtual list to realize for `scroll` inside `view`, plus the
+/// anchor row's top offset against the list's top (negative while it is partly scrolled off).
+pub fn list_window(scroll: f32, rows: u64, row_h: f32, view: f32) -> (u64, u64, f32) {
+    if rows == 0u64 || view <= 0.0 { return (0u64, 0u64, 0.0) }
+    let s = clamp_scroll(scroll, rows, row_h, view)
+    let fi = (s / row_h).to_i64()
+    let first = if fi < 0 { 0u64 } else { fi.to_u64() }
+    let first = if first >= rows { rows - 1u64 } else { first }
+    let vi = (view / row_h).to_i64()
+    let visible = if vi < 1 { 1u64 } else { vi.to_u64() } + 2u64
+    let end = if first + visible > rows { rows } else { first + visible }
+    let top = 0.0 - (s - first.to_f32() * row_h)
+    (first, end, top)
+}
+
+/// Display column of byte offset `off` in `s`, counting one column per scalar. Monospace
+/// ASCII is exact; wide scalars are one column, which is close enough for highlight boxes.
+/// Display columns of one Unicode scalar, in a monospace cell: 2 for the East Asian wide and
+/// fullwidth blocks (CJK, Hangul, Kana, fullwidth forms, and the emoji planes), 1 otherwise.
+/// Combining marks and zero-width joiners take no column, so a decomposed accent does not shift
+/// the rest of the line.
+pub fn scalar_cols(cp: u32) -> u64 {
+    if cp < 0x20u32 { return 1u64 }
+    if cp < 0x7Fu32 { return 1u64 }
+    // Combining diacritics, zero-width spaces/joiners, variation selectors: no advance.
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32) || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) || cp == 0x200Bu32 || cp == 0x200Cu32
+        || cp == 0x200Du32 || cp == 0xFEFFu32
+    { return 0u64 }
+    if cp < 0x1100u32 { return 1u64 }
+    // East Asian Wide / Fullwidth ranges (Unicode 15 EastAsianWidth=W|F, plus the emoji planes).
+    let wide = (cp >= 0x1100u32 && cp <= 0x115Fu32)          // Hangul Jamo
+        || (cp >= 0x2E80u32 && cp <= 0x303Eu32)               // CJK radicals, Kangxi, CJK punctuation
+        || (cp >= 0x3041u32 && cp <= 0x33FFu32)               // Hiragana, Katakana, Bopomofo, CJK compat
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)               // CJK extension A
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)               // CJK unified ideographs
+        || (cp >= 0xA000u32 && cp <= 0xA4CFu32)               // Yi
+        || (cp >= 0xA960u32 && cp <= 0xA97Fu32)               // Hangul Jamo extended A
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)               // Hangul syllables
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)               // CJK compatibility ideographs
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32)               // vertical forms
+        || (cp >= 0xFE30u32 && cp <= 0xFE6Fu32)               // CJK compatibility forms
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)               // fullwidth forms
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)               // fullwidth signs
+        || (cp >= 0x1F300u32 && cp <= 0x1F64Fu32)             // emoji
+        || (cp >= 0x1F900u32 && cp <= 0x1F9FFu32)             // supplemental emoji
+        || (cp >= 0x20000u32 && cp <= 0x3FFFD1u32)            // CJK extensions B..
+    if wide { 2u64 } else { 1u64 }
+}
+
+/// Display columns of one UTF-8 line, counting wide scalars as two cells. Stops at `off`, which
+/// is clamped to `s.len`.
+pub fn col_of(s: str, off: u64) -> u64 {
+    let sb: [u8] = s
+    let n = sb.len()
+    let lim = if off > n { n } else { off }
+    let cols: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lim {
+        let b = sb[i]
+        if (b & 0xC0u8) != 0x80u8 {
+            let at = if i > n { n } else { i }
+            cols = cols + scalar_cols(std.text.scalar_at(s, at))
+        }
+        i = i + 1u64
+    }
+    cols
+}

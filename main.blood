@@ -1,0 +1,1396 @@
+/// `logview`: a light log viewer over a memory-mapped file.
+///
+/// Layout (kate-like, top to bottom): menu bar, the log view (a virtual list that declares only
+/// the rows on screen), the search field, the match panel, and a status line. Menus cover file
+/// open/reload, copy, zoom, full screen, themes and fonts. Everything the log view needs costs one
+/// mmap plus one `mask64` sweep, so a multi-hundred-MB file opens instantly and scrolls smoothly.
+namespace logview
+
+/// Row height at `size_pt` points: the measured line box of the mono face plus a little air.
+fn row_h(size_pt: f32) -> f32 { size_pt * 1.36 }
+
+/// Longest slice of one line handed to the text renderer.
+priv const MAX_LINE: u64 = 4096u64
+priv const ROOT_PAD: f32 = 8.0
+priv const GAP: f32 = 6.0
+priv const MENU_H: f32 = 30.0
+priv const MENU_W: f32 = 72.0
+priv const SEARCH_H: f32 = 34.0
+priv const STATUS_H: f32 = 18.0
+priv const HDR_H: f32 = 18.0
+/// Gap between the line-number gutter and the line text.
+priv const GUT_GAP: f32 = 10.0
+/// Invisible grab strips along the window's right and bottom edges, for a self-resizing window
+/// whose compositor gives it no frame to drag (GNOME Wayland has no xdg-decoration server).
+priv const GRIP: f32 = 6.0
+/// Smallest size a grip drag will leave the window.
+priv const WIN_MIN_W: f32 = 420.0
+priv const WIN_MIN_H: f32 = 240.0
+/// Horizontal padding of the drop-down panel against the window's left edge: `ROOT_PAD` plus the
+/// menu bar's own inset, so a panel always hangs directly under the button that opened it.
+priv const MENU_INSET: f32 = 12.0
+
+/// One theme's colours as packed 0xRRGGBB values, so a theme is a `Copy` table row.
+@derive(Copy)
+struct Pal {
+    bg: u32 = 0x111113u32
+    surface: u32 = 0x18181bu32
+    border: u32 = 0x27272au32
+    text: u32 = 0xf4f4f5u32
+    muted: u32 = 0xa1a1aau32
+    subtle: u32 = 0x71717au32
+    accent: u32 = 0xdc2626u32
+    /// Full-width band behind a line that matched the query.
+    band: u32 = 0x1b1b22u32
+    /// Band behind the line the user selected.
+    cur: u32 = 0x27272fu32
+    /// Mark behind one occurrence of the query.
+    mark: u32 = 0xf59e0bu32
+    mark_a: f32 = 0.38
+    /// Line-number ink.
+    gutter: u32 = 0x52525bu32
+    /// Match-panel row under the pointer's last jump.
+    sel: u32 = 0xdc2626u32
+    /// Ink of a line that matched the query, which sits on `band` instead of `bg`.
+    hit_text: u32 = 0xfafafau32
+    /// True for palettes whose `bg` is light, so native window chrome and text tint agree.
+    light: bool = false
+}
+
+priv const THEME_N: u64 = 6u64
+
+fn theme_name(ix: u64) -> str {
+    match ix {
+        1u64 => "Light"
+        2u64 => "Nord"
+        3u64 => "Gruvbox"
+        4u64 => "Solarized"
+        5u64 => "Monokai"
+        _ => "Midnight"
+    }
+}
+
+fn pal_of(ix: u64) -> Pal {
+    match ix {
+        1u64 => Pal {
+            bg: 0xffffffffu32, surface: 0xf4f4f5u32, border: 0xe4e4e7u32, text: 0x18181bu32,
+            muted: 0x52525bu32, subtle: 0x71717au32, accent: 0xdc2626u32, band: 0xfdf3e3u32,
+            cur: 0xd4d4d8u32, mark: 0xf59e0bu32, mark_a: 0.55, gutter: 0xa1a1aau32,
+            sel: 0xdc2626u32, hit_text: 0x18181bu32, light: true,
+        }
+        2u64 => Pal {
+            bg: 0x2e3440u32, surface: 0x3b4252u32, border: 0x434c5eu32, text: 0xeceff4u32,
+            muted: 0xa3adc2u32, subtle: 0x7b88a1u32, accent: 0x88c0d0u32, band: 0x3b4252u32,
+            cur: 0x434c5eu32, mark: 0xebcb8bu32, mark_a: 0.32, gutter: 0x616e88u32,
+            sel: 0x5e81acu32,
+        }
+        3u64 => Pal {
+            bg: 0x282828u32, surface: 0x3c3836u32, border: 0x504945u32, text: 0xebdbb2u32,
+            muted: 0xa89984u32, subtle: 0x928374u32, accent: 0xfb4934u32, band: 0x32302fu32,
+            cur: 0x504945u32, mark: 0xfabd2fu32, mark_a: 0.30, gutter: 0x7c6f64u32,
+            sel: 0xd65d0eu32,
+        }
+        4u64 => Pal {
+            bg: 0x002b36u32, surface: 0x073642u32, border: 0x586e75u32, text: 0x93a1a1u32,
+            muted: 0x839496u32, subtle: 0x657b83u32, accent: 0x268bd2u32, band: 0x073642u32,
+            cur: 0x0e4b57u32, mark: 0xb58900u32, mark_a: 0.34, gutter: 0x586e75u32,
+            sel: 0x268bd2u32,
+        }
+        5u64 => Pal {
+            bg: 0x272822u32, surface: 0x3e3d32u32, border: 0x49483eu32, text: 0xf8f8f2u32,
+            muted: 0xa6a28au32, subtle: 0x75715eu32, accent: 0xf92672u32, band: 0x3e3d32u32,
+            cur: 0x49483eu32, mark: 0xe6db74u32, mark_a: 0.30, gutter: 0x75715eu32,
+            sel: 0xf92672u32,
+        }
+        _ => Pal {}
+    }
+}
+
+fn c(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+/// Font families the log view offers. Chosen ones are registered into `ui.FACE_USER` — the Linux
+/// text backend refuses to overwrite a system slot such as `FACE_MONO`.
+priv const FONTS: [str; 7] = [
+    "Sarasa Mono SC", "Noto Sans Mono CJK SC", "Noto Sans Mono", "DejaVu Sans Mono",
+    "Liberation Mono", "Ubuntu Mono", "FreeMono",
+]
+
+priv const FONT_N: u64 = 7u64
+pub const PT_MIN: f32 = 8.0
+pub const PT_MAX: f32 = 28.0
+priv const PT_STEP: f32 = 1.0
+/// Scroll points that add up to one zoom step while Ctrl is held. One wheel notch is about 24
+/// points, so two notches move the font one point.
+priv const ZOOM_WHEEL_STEP: f32 = 48.0
+pub const PT_DEFAULT: f32 = 12.5
+
+/// UI-only state, boxed so `on` can change it: `App` itself stays a `Copy` value.
+struct Ui {
+    theme: u64 = 0u64
+    font_ix: u64 = 0u64
+    font_pt: f32 = PT_DEFAULT
+    /// 0 nothing, 1 a menu drop-down, 2 settings, 3 the open-file dialog, 4 the about card.
+    overlay: u64 = 0u64
+    /// Index of the open menu while `overlay == 1`.
+    menu: u64 = 0u64
+    /// Text typed into the open-file dialog.
+    open_text: str = ""
+    /// Last thing the user was told, shown in the status line until the next action.
+    note: str = ""
+    /// Non-zero freezes the UI against input. Set by `--panel`, so headless screenshots the
+    /// scripted input cannot dismiss the panel they are meant to show.
+    lock: u64 = 0u64
+    /// Scroll distance accumulated while Ctrl (or Cmd) is held, so a trackpad gesture zooms one
+    /// step at a time instead of once per wheel event.
+    zoom_accum: f32 = 0.0
+    /// Last viewport size seen in `draw_doc`, and the sizes recorded around a full-screen
+    /// toggle. A Wayland compositor answers `unset_fullscreen` with `configure(0, 0)` ("pick your
+    /// own size"), which the toolkit shell leaves alone, so the window keeps the full-screen
+    /// viewport after leaving full screen; `Msg.RestoreSize` puts the pre-full-screen size back.
+    vp_w: f32 = 0.0
+    vp_h: f32 = 0.0
+    fs: bool = false
+    fs_w: f32 = 0.0
+    fs_h: f32 = 0.0
+    pre_fs_w: f32 = 0.0
+    pre_fs_h: f32 = 0.0
+    /// Window size when a grip drag started, so a drag is `start + delta` from a fixed base.
+    grip_w: f32 = 0.0
+    grip_h: f32 = 0.0
+    /// Cursor the pointer asks for right now: 0 default, 3 east-west, 4 north-south.
+    cursor: u32 = 0u32
+}
+
+/// UI state: the handles of the boxed document and UI state, plus the window host handle used for
+/// the clipboard, font registration and native chrome theme.
+@derive(Copy) struct App { doc: u64 = 0u64, ui: u64 = 0u64, host: u64 = 0u64 }
+
+enum Msg {
+    /// The search field's value changed.
+    Query { text: str }
+    /// One more chunk of the file has been scanned.
+    Step
+    /// Pointer wheel over the log list (`dy` points, `+` down).
+    Wheel { dy: f32 }
+    HitWheel { dy: f32 }
+    /// A hit row was clicked: scroll the log to that line.
+    Jump { hit: u64 }
+    FocusSearch
+    Page { down: bool }
+    /// Home / End: jump to the first / last page of the log.
+    Edge { end: bool }
+    /// A log line was clicked; `extend` keeps the anchor and moves the far end (Shift+click).
+    Pick { line: u64, extend: bool }
+    /// The Quit button or Ctrl+Q: close the window.
+    Quit
+    /// The Fullscreen button or F11: toggle full screen.
+    ToggleFullscreen
+    /// Open (or close, when it is already open) the drop-down of menu `ix`.
+    Menu { ix: u64 }
+    /// Close whatever overlay is showing.
+    CloseOverlay
+    OpenDialog
+    OpenText { text: str }
+    OpenCommit
+    Reload
+    Copy
+    CopyHits
+    ClearSel
+    Settings
+    About
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    SetTheme { ix: u64 }
+    SetFont { ix: u64 }
+    /// Select every line, so one Ctrl+C copies the whole file.
+    SelectAll
+    /// Move the log by exactly one row (Up / Down), at the current zoom.
+    LineStep { down: bool }
+    /// Grow or shrink the selection by one line from its far end (Shift+Up / Shift+Down).
+    Extend { end: bool }
+    /// The wheel turned with Ctrl (or Cmd) held: zoom by `dy` points of scroll.
+    ZoomWheel { dy: f32 }
+    /// Put the pre-full-screen window size back, once the compositor has left full screen.
+    RestoreSize
+    /// A window grip drag moved the pointer to `dx`,`dy` from where the drag started.
+    GripMove { dx: f32, dy: f32 }
+    /// A grip drag began (`start`) or ended.
+    Grip { start: bool }
+    /// The pointer moved onto a resize grip (`kind` = 3 east-west, 4 north-south) or off it (`0`).
+    GripHover { kind: u32 }
+    NextTheme
+}
+
+fn search_id() -> ui.Id { ui.key("root").child("q") }
+
+/// True when a wheel event should zoom instead of scroll: Ctrl (or Cmd on a Mac keyboard) is down.
+fn zoom_wheel(ev: ui.InputEvent) -> bool { ev.mods.ctrl || ev.mods.cmd }
+
+/// Display columns and end offset of `lb[from..to]`, starting from column `cols`.
+fn adv_cols(lb: [u8], from: u64, to: u64, cols: u64) -> (u64, u64) {
+    let lim = if to > lb.len() { lb.len() } else { to }
+    let line = std.text.from_utf8_lossy(lb)
+    let c = cols
+    let i = from
+    while i < lim {
+        if (lb[i] & 0xC0u8) != 0x80u8 { c = c + logview.scalar_cols(std.text.scalar_at(line, i)) }
+        i = i + 1u64
+    }
+    (lim, c)
+}
+
+/// `n` rendered as decimal text; `buf` is the caller's scratch so the draw loop allocates
+/// nothing per row.
+fn fmt_u64(mut buf: [u8], n: u64) -> str {
+    let k = std.text.write_decimal(mut buf, 0u64, n)
+    std.text.from_utf8_lossy(buf[0u64..k])
+}
+
+/// Height of the match panel: about a quarter of the window, clamped so it never crowds the log.
+fn hits_h(vp_h: f32) -> f32 {
+    let want = vp_h * 0.26
+    if want < 54.0 { 54.0 } else if want > 220.0 { 220.0 } else { want }
+}
+
+/// Height left for the log list once the menu bar, search row, match panel and status line took
+/// their share of the window.
+fn log_h(vp_h: f32, hh: f32) -> f32 {
+    // root pad (2 * 8) + four gaps + menu + search + status.
+    let chrome = ROOT_PAD * 2.0 + GAP * 4.0 + MENU_H + SEARCH_H + STATUS_H + hh
+    let h = vp_h - chrome
+    if h < 40.0 { 40.0 } else { h }
+}
+
+/// Width of the line-number gutter: as many columns as the largest line number needs.
+fn gutter_w(rows: u64, cw: f32) -> f32 {
+    let digits: u64 = if rows < 10u64 { 1u64 } else if rows < 100u64 { 2u64 }
+        else if rows < 1000u64 { 3u64 } else if rows < 10000u64 { 4u64 }
+        else if rows < 100000u64 { 5u64 } else if rows < 1000000u64 { 6u64 }
+        else if rows < 10000000u64 { 7u64 } else if rows < 100000000u64 { 8u64 }
+        else { 9u64 }
+    digits.to_f32() * cw + GUT_GAP * 2.0
+}
+
+// ---------------------------------------------------------------- draw
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    let d: Doc = std.hot.box_take<Doc>(s.doc)
+    let u: Ui = std.hot.box_take<Ui>(s.ui)
+    draw_doc(mut v, mut d, mut u)
+    std.hot.box_put<Doc>(s.doc, move d)
+    std.hot.box_put<Ui>(s.ui, move u)
+}
+
+fn draw_doc(mut v: ui.View<Msg>, mut d: Doc, mut u: Ui) {
+    // A frame is coming anyway, so advance the scan here too: the search finishes even if
+    // the host clock (and with it `cmds.after`) is not ticking.
+    if d.scanning { let _ = Doc.search_step(mut d) }
+
+    let p = pal_of(u.theme)
+    let font = ui.Font.sized(u.font_pt, log_face(u))
+    let num_font = ui.Font.aligned(u.font_pt, log_face(u), ui.TextAlign.Right)
+    let cw = v.measure_text("0000000000", font) / 10.0
+    let rh = row_h(u.font_pt)
+    let vp = v.vp()
+    u.vp_w = vp.w
+    u.vp_h = vp.h
+    if u.fs { u.fs_w = vp.w; u.fs_h = vp.h }
+    let hh = hits_h(vp.h)
+    let lh = log_h(vp.h, hh)
+    let hit_list_h = if hh > HDR_H + GAP { hh - HDR_H - GAP } else { 1.0 }
+
+    d.vh = lh
+    d.hit_vh = hit_list_h
+    d.scroll = clamp_scroll(d.scroll, Doc.line_count(d), rh, lh)
+    d.hit_scroll = clamp_scroll(d.hit_scroll, Doc.hit_count(d), rh, hit_list_h)
+
+    // The pad sits on `main`, not on `root`, so the resize grips can hug the real window edge.
+    let root_st = v.style(ui.Style { bg: .Some(c(p.bg, 1.0)) })
+    let root = v.open_stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st })
+    let col_st = v.style(ui.Style { pad: ui.Insets.all(ROOT_PAD) })
+    let col = v.open_col("main", ui.Box { w: .Fill, h: .Fill, gap: GAP, style: col_st })
+    draw_menubar(mut v, u, p, font)
+    draw_log(mut v, d, u, p, font, num_font, cw, vp.w - ROOT_PAD * 2.0, lh)
+    draw_search(mut v, d, p, font)
+    draw_hits(mut v, d, u, p, font, num_font, cw, vp.w - ROOT_PAD * 2.0, hh, hit_list_h)
+    draw_status(mut v, d, u, p, font)
+    v.end(move col)
+    draw_keys(mut v)
+    if u.overlay != 0u64 { draw_overlay(mut v, u, p, font, vp.w, vp.h) }
+    draw_grips(mut v, p)
+    v.end(move root)
+}
+
+/// The size a grip drag asks for: the size at drag start plus the pointer delta, never below the
+/// window minimums.
+pub fn grip_size(base_w: f32, base_h: f32, dx: f32, dy: f32) -> (f32, f32) {
+    let w = base_w + dx
+    let h = base_h + dy
+    (if w < WIN_MIN_W { WIN_MIN_W } else { w }, if h < WIN_MIN_H { WIN_MIN_H } else { h })
+}
+
+/// The window's own resize grips. This compositor gives the window no frame to drag, so the
+/// right and bottom edges of the viewport are the handles: a 6pt strip that turns the pointer
+/// into a resize arrow and asks the host for a new logical size while it is dragged.
+fn draw_grips(mut v: ui.View<Msg>, p: Pal) {
+    v.col("grip_col", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+        grip_strip(mut v, "grip_bottom", false, p)
+    })
+    v.row("grip_row", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+        grip_strip(mut v, "grip_right", true, p)
+    })
+}
+
+fn grip_strip(mut v: ui.View<Msg>, key: str, vertical: bool, p: Pal) {
+    let w = if vertical { ui.Sizing.Fixed { pt: GRIP } } else { ui.Sizing.Fill }
+    let h = if vertical { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: GRIP } }
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack(key, ui.Box { w, h, style: st }, |mut v| {
+        // Three short diagonal strokes in the corner, the usual "drag me" tell on a window whose
+        // compositor draws no frame of its own.
+        if vertical {
+            // Three dots stepping up-left from the corner: the usual "drag me" tell for a window
+            // whose compositor draws no frame of its own.
+            let ink = c(p.subtle, 0.55)
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let off = i.to_f32() * 4.0 + 3.0
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(0.0 - GRIP - off, 0.0 - off, 1.5, 1.5)
+                    fill: ink
+                    pin_x: .End
+                    pin_y: .End
+                })
+                i = i + 1u64
+            }
+        }
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            match ev.kind {
+                ui.DragKind.Start => Option.Some(Msg.Grip { start: true })
+                ui.DragKind.Move => Option.Some(Msg.GripMove { dx: ev.dx, dy: ev.dy })
+                ui.DragKind.End => Option.Some(Msg.Grip { start: false })
+                _ => Option.None
+            }
+        })
+        v.on_input { move ev => match ev.kind {
+            .Move => .Send(Msg.GripHover { kind: if vertical { 3u32 } else { 4u32 } }),
+            .Leave => .Send(Msg.GripHover { kind: 0u32 }),
+            _ => .Pass
+        } }
+    })
+}
+
+fn draw_menubar(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
+    let bar = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 8.0
+        corners: ui.CornerShape.Squircle
+        pad: ui.Insets.xy(4.0, 3.0)
+        shadow_blur: 14.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.22
+    })
+    let row = v.open_row("menubar", ui.Box { w: .Fill, h: .Fixed { pt: MENU_H }, gap: 2.0, style: bar })
+    let bst = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        hover_bg: .Some(c(p.border, 1.0))
+        pressed_bg: .Some(c(p.accent, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        color: .Some(c(p.text, 1.0))
+        font
+    })
+    // The menu whose panel is open keeps the accent, so the bar shows where you are.
+    let open_ix = if u.overlay == 1u64 { u.menu + 1u64 } else { 0u64 }
+    let on_st = v.style(ui.Style {
+        bg: .Some(c(p.accent, 0.9))
+        hover_bg: .Some(c(p.accent, 1.0))
+        pressed_bg: .Some(c(p.accent, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        color: .Some(c(p.text, 1.0))
+        font
+    })
+    let file_st = if open_ix == 1u64 { on_st } else { bst }
+    let edit_st = if open_ix == 2u64 { on_st } else { bst }
+    let view_st = if open_ix == 3u64 { on_st } else { bst }
+    let set_st = if open_ix == 4u64 { on_st } else { bst }
+    let help_st = if open_ix == 5u64 { on_st } else { bst }
+    v.button_box("m_file", "文件", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, file_st, Msg.Menu { ix: 0u64 })
+    v.button_box("m_edit", "编辑", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, edit_st, Msg.Menu { ix: 1u64 })
+    v.button_box("m_view", "视图", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, view_st, Msg.Menu { ix: 2u64 })
+    v.button_box("m_set", "设置", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, set_st, Msg.Menu { ix: 3u64 })
+    v.button_box("m_help", "帮助", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, help_st, Msg.Menu { ix: 4u64 })
+    // A quiet right-hand summary of the font, then the full-screen toggle: the top-right corner
+    // is where a window without a compositor frame puts its own controls.
+    v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Hug)
+    let qst = v.style(ui.Style { color: .Some(c(p.muted, 1.0)), font, skip_text_measure: true })
+    v.text_box("barq", query_summary(u, p), ui.Sizing.Hug, ui.Sizing.Fill, qst)
+    let fs_label = if u.fs { "还原" } else { "全屏" }
+    v.button_box("fsbtn", fs_label, ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, bst, Msg.ToggleFullscreen)
+    v.end(move row)
+}
+
+fn query_summary(u: Ui, p: Pal) -> str {
+    let _ = p
+    if u.note.len() > 0u64 { return u.note.clone() }
+    let b = std.text.Builder.new()
+    b.push_str("字体 ")
+    b.push_str(FONTS[u.font_ix])
+    b.push_str(" ")
+    b.push_u64(u.font_pt.to_i64().to_u64())
+    b.finish()
+}
+
+fn draw_log(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font, num_font: ui.Font,
+            cw: f32, list_w: f32, list_h: f32) {
+    let rows = Doc.line_count(d)
+    let rh = row_h(u.font_pt)
+    let (first, end, top) = list_window(d.scroll, rows, rh, list_h)
+    let at = ui.ListAt { first, end, anchor: first, top, sticky: Option.None, count: rows }
+    let lst = v.style(ui.Style {
+        bg: .Some(c(p.bg, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        clip_children: true
+        radius: 6.0
+    })
+    let band = c(p.band, 1.0)
+    let cur_band = c(p.cur, 1.0)
+    let mark = c(p.mark, p.mark_a)
+    let gutter = c(p.gutter, 1.0)
+    let ink = c(p.text, 1.0)
+    let qb: [u8] = d.query
+    let gut = gutter_w(rows, cw)
+    let (sel_lo, sel_hi) = Doc.selection(d)
+    let gl = v.open_list("log", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: lst }, at)
+    if rows > 0u64 {
+        for r in first..end {
+            let line = Doc.line_text(d, r, MAX_LINE)
+            let lb: [u8] = line
+            let hit = Doc.is_hit_line(d, r)
+            let sel = r >= sel_lo && r <= sel_hi
+            let g = v.open_stack_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: rh } })
+            v.on_click(Msg.Pick { line: r, extend: false })
+            if sel {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(0.0, 0.0, list_w, rh)
+                    fill: cur_band
+                })
+            }
+            if hit {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(0.0, 0.0, list_w, rh)
+                    fill: band
+                })
+            }
+            let nbuf: [u8; 24] = [0; 24]
+            let ns = fmt_u64(mut nbuf, r + 1u64)
+            let _ = v.paint_text(ns, ui.PaintText {
+                at: ui.Rect.new(0.0, 0.0, gut - GUT_GAP, rh)
+                color: gutter
+                font: num_font
+            })
+            if qb.len() > 0u64 && lb.len() > 0u64 {
+                let cur_off: u64 = 0u64
+                let cur_col: u64 = 0u64
+                let pos: u64 = 0u64
+                loop {
+                    if pos + qb.len() > lb.len() { break () }
+                    let f = std.bytes.find(lb, pos, lb.len(), qb)
+                    if f + qb.len() > lb.len() { break () }
+                    let (o2, c2) = adv_cols(lb, cur_off, f, cur_col)
+                    let (o3, c3) = adv_cols(lb, f, f + qb.len(), c2)
+                    let x = gut + c2.to_f32() * cw
+                    let w = (c3 - c2).to_f32() * cw
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(x, 0.0, w, rh)
+                        fill: mark
+                    })
+                    cur_off = o3
+                    cur_col = c3
+                    pos = f + qb.len()
+                }
+            }
+            if lb.len() > 0u64 {
+                let cols = col_of(line, lb.len())
+                let _ = v.paint_text(line, ui.PaintText {
+                    at: ui.Rect.new(gut, 0.0, cols.to_f32() * cw + 16.0, rh)
+                    color: if hit { c(p.hit_text, 1.0) } else { ink }
+                    font
+                })
+            }
+            v.end(move g)
+        }
+    }
+    v.end(move gl)
+    v.on_input { move ev => match ev.kind {
+        .Wheel { dy, .. } => if zoom_wheel(ev) { .Send(Msg.ZoomWheel { dy: 0.0 - dy }) } else { .Send(Msg.Wheel { dy }) }
+        _ => .Pass
+    } }
+}
+
+fn draw_search(mut v: ui.View<Msg>, d: Doc, p: Pal, font: ui.Font) {
+    let row = v.open_row("bar", ui.Box { w: .Fill, h: .Fixed { pt: SEARCH_H }, gap: GAP })
+    let st = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        color: .Some(c(p.text, 1.0))
+        font
+        focus_for: search_id()
+    })
+    v.field("q", "搜索 (Ctrl+F)", d.query.clone(), ui.FieldSpec {
+        h: ui.Sizing.Fixed { pt: SEARCH_H - 4.0 }
+        style: st
+        font: Option.Some(font)
+    }, |move text| Msg.Query { text: move text })
+    let bst = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        hover_bg: .Some(c(p.border, 1.0))
+        pressed_bg: .Some(c(p.accent, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        color: .Some(c(p.text, 1.0))
+        font
+    })
+    v.button_box("prev", "上一个", ui.Sizing.Hug, ui.Sizing.Fill, bst, Msg.Page { down: false })
+    v.button_box("next", "下一个", ui.Sizing.Hug, ui.Sizing.Fill, bst, Msg.Page { down: true })
+    v.button_box("copy", "复制", ui.Sizing.Hug, ui.Sizing.Fill, bst, Msg.Copy)
+    v.end(move row)
+}
+
+fn draw_hits(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font, num_font: ui.Font,
+             cw: f32, list_w: f32, hh: f32, list_h: f32) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 8.0
+        corners: ui.CornerShape.Squircle
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let box = v.open_col("hits", ui.Box { w: .Fill, h: .Fixed { pt: hh }, gap: GAP, style: box_st })
+    let hdr = v.style(ui.Style { color: .Some(c(p.muted, 1.0)), font, skip_text_measure: true })
+    v.text_box("hdr", hit_header(d), ui.Sizing.Fill, ui.Sizing.Fixed { pt: HDR_H }, hdr)
+    let hits = Doc.hit_count(d)
+    let rh = row_h(u.font_pt)
+    let (first, end, top) = list_window(d.hit_scroll, hits, rh, list_h)
+    let at = ui.ListAt { first, end, anchor: first, top, sticky: Option.None, count: hits }
+    let lst = v.style(ui.Style { bg: .Some(c(p.surface, 1.0)), clip_children: true, radius: 4.0 })
+    let sel = c(p.sel, 0.28)
+    let ink = c(p.text, 1.0)
+    let acc = c(p.accent, 1.0)
+    let lw = gutter_w(Doc.line_count(d), cw)
+    let gl = v.open_list("hitlist", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: lst }, at)
+    for r in first..end {
+        let line = d.hits[r]
+        let g = v.open_stack_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: rh } })
+        v.on_click(Msg.Jump { hit: r })
+        if r == d.sel {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(0.0, 0.0, list_w, rh)
+                fill: sel
+            })
+        }
+        let nbuf: [u8; 24] = [0; 24]
+        let ns = fmt_u64(mut nbuf, line + 1u64)
+        let _ = v.paint_text(ns, ui.PaintText {
+            at: ui.Rect.new(0.0, 0.0, lw - GUT_GAP, rh)
+            color: acc
+            font: num_font
+        })
+        let txt = Doc.line_text(d, line, 200u64)
+        if txt.len() > 0u64 {
+            let tw = col_of(txt, txt.len()).to_f32() * cw + 16.0
+            let _ = v.paint_text(txt, ui.PaintText {
+                at: ui.Rect.new(lw, 0.0, tw, rh)
+                color: ink
+                font
+            })
+        }
+        v.end(move g)
+    }
+    v.end(move gl)
+    v.on_input { move ev => match ev.kind {
+        .Wheel { dy, .. } => if zoom_wheel(ev) { .Send(Msg.ZoomWheel { dy: 0.0 - dy }) } else { .Send(Msg.HitWheel { dy }) }
+        _ => .Pass
+    } }
+    v.end(move box)
+}
+
+fn hit_header(d: Doc) -> str {
+    let b = std.text.Builder.new()
+    b.push_u64(Doc.hit_count(d))
+    b.push_str(" 个匹配")
+    if d.scanning { b.push_str(" ...") }
+    if d.hit_truncated { b.push_str(" (已达上限)") }
+    b.finish()
+}
+
+fn draw_status(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font) {
+    let st = v.style(ui.Style { color: .Some(c(p.subtle, 1.0)), font, skip_text_measure: true })
+    let text = if u.note.len() > 0u64 {
+        let b = std.text.Builder.new()
+        b.push_str(u.note)
+        b.push_str("   |   ")
+        b.push_str(d.status)
+        b.finish()
+    } else { d.status.clone() }
+    v.text_box("status", text, ui.Sizing.Fill, ui.Sizing.Fixed { pt: STATUS_H }, st)
+}
+
+/// Window-wide keyboard shortcuts. They are declared inside the root scope so the modal
+/// backdrop in front of them gates them while an overlay is open.
+fn draw_keys(mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let ctrl = ui.Mods { ctrl: true }
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let ctrl_shift = ui.Mods { ctrl: true, shift: true }
+    // Text chords stop at the focused field, so bind them scope-wide: the field still wins for
+    // typing, and an unfocused log view gets the shortcut.
+    v.key(ui.KeyIn.Char { ch: 102u32 }, ctrl, Msg.FocusSearch)
+    v.key(ui.KeyIn.Char { ch: 102u32 }, cmd, Msg.FocusSearch)
+    v.key(ui.KeyIn.Char { ch: 99u32 }, ctrl, Msg.Copy)
+    v.key(ui.KeyIn.Char { ch: 99u32 }, cmd, Msg.Copy)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, ctrl, Msg.Quit)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, cmd, Msg.Quit)
+    v.key(ui.KeyIn.Char { ch: 48u32 }, ctrl, Msg.ZoomReset)
+    v.key(ui.KeyIn.Char { ch: 48u32 }, cmd, Msg.ZoomReset)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, ctrl, Msg.ZoomIn)
+    v.key(ui.KeyIn.Char { ch: 61u32 }, cmd, Msg.ZoomIn)
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ctrl_shift, Msg.ZoomIn)
+    v.key(ui.KeyIn.Char { ch: 43u32 }, ctrl, Msg.ZoomIn)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, ctrl, Msg.ZoomOut)
+    v.key(ui.KeyIn.Char { ch: 45u32 }, cmd, Msg.ZoomOut)
+    v.key(ui.KeyIn.Char { ch: 97u32 }, ctrl, Msg.SelectAll)
+    v.key(ui.KeyIn.Char { ch: 97u32 }, cmd, Msg.SelectAll)
+    v.key(ui.KeyIn.F { n: 11u8 }, none, Msg.ToggleFullscreen)
+    v.key(ui.KeyIn.Escape, none, Msg.CloseOverlay)
+    v.key(ui.KeyIn.PageUp, none, Msg.Page { down: false })
+    v.key(ui.KeyIn.PageDown, none, Msg.Page { down: true })
+    v.key(ui.KeyIn.Home, none, Msg.Edge { end: false })
+    v.key(ui.KeyIn.End, none, Msg.Edge { end: true })
+    v.key(ui.KeyIn.Down, none, Msg.LineStep { down: true })
+    v.key(ui.KeyIn.Up, none, Msg.LineStep { down: false })
+    v.key(ui.KeyIn.Down, shift, Msg.Extend { end: true })
+    v.key(ui.KeyIn.Up, shift, Msg.Extend { end: false })
+}
+
+// ---------------------------------------------------------------- overlays
+
+fn draw_overlay(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font, vw: f32, vh: f32) {
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(c(0x000000u32, 0.45))
+        overlay: true
+        blocks_input: true
+    })
+    let sc = v.open_stack("overlay", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh }, style: scrim_st })
+    v.on_click(Msg.CloseOverlay)
+    if u.overlay == 1u64 {
+        draw_menu_panel(mut v, u, p, font)
+    } else if u.overlay == 2u64 {
+        draw_settings(mut v, u, p, font)
+    } else if u.overlay == 3u64 {
+        draw_open_dialog(mut v, u, p, font)
+    } else {
+        draw_about(mut v, u, p, font)
+    }
+    v.end(move sc)
+}
+
+fn draw_menu_panel(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
+    let left = MENU_INSET + u.menu.to_f32() * (MENU_W + 2.0)
+    let host = v.open_col("menu_anchor", ui.Box {
+        w: .Fill, h: .Fill
+        pad: ui.Insets { left, top: ROOT_PAD + MENU_H + 4.0, right: 0.0, bottom: 0.0 }
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 8.0
+        pad: ui.Insets.all(6.0)
+        shadow_blur: 24.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.35
+    })
+    let card = v.open_col("menu_card", ui.Box { w: .Fixed { pt: 230.0 }, h: .Hug, gap: 2.0, style: card_st })
+    match u.menu {
+        0u64 => {
+            menu_item(mut v, p, font, "打开…", Msg.OpenDialog)
+            menu_item(mut v, p, font, "重新载入", Msg.Reload)
+            menu_sep(mut v, p)
+            menu_item(mut v, p, font, "退出", Msg.Quit)
+        }
+        1u64 => {
+            menu_item(mut v, p, font, "复制选中行    Ctrl+C", Msg.Copy)
+            menu_item(mut v, p, font, "复制全部匹配", Msg.CopyHits)
+            menu_sep(mut v, p)
+            menu_item(mut v, p, font, "清除选区", Msg.ClearSel)
+        }
+        2u64 => {
+            menu_item(mut v, p, font, "放大    Ctrl++", Msg.ZoomIn)
+            menu_item(mut v, p, font, "缩小    Ctrl+-", Msg.ZoomOut)
+            menu_item(mut v, p, font, "重置缩放  Ctrl+0", Msg.ZoomReset)
+            menu_sep(mut v, p)
+            menu_item(mut v, p, font, "下一个主题", Msg.NextTheme)
+            menu_item(mut v, p, font, "全屏    F11", Msg.ToggleFullscreen)
+        }
+        3u64 => {
+            menu_item(mut v, p, font, "设置…", Msg.Settings)
+        }
+        _ => {
+            menu_item(mut v, p, font, "关于 / 快捷键", Msg.About)
+        }
+    }
+    v.end(move card)
+    v.end(move host)
+}
+
+fn menu_item(mut v: ui.View<Msg>, p: Pal, font: ui.Font, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        hover_bg: .Some(c(p.border, 1.0))
+        pressed_bg: .Some(c(p.accent, 1.0))
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        color: .Some(c(p.text, 1.0))
+        font
+    })
+    v.button_box(label, label, ui.Sizing.Fill, ui.Sizing.Fixed { pt: std.num.max(24.0, 0.0) }, st, move msg)
+}
+
+fn menu_sep(mut v: ui.View<Msg>, p: Pal) {
+    let st = v.style(ui.Style { bg: .Some(c(p.border, 1.0)) })
+    v.spacer_styled("sep", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 }, st)
+}
+
+fn draw_settings(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
+    let (wrap, card) = centered_card(mut v, p, 460.0)
+    let title = v.style(ui.Style { color: .Some(c(p.text, 1.0)), font: ui.Font.sized(u.font_pt + 2.5, ui.FACE_BOLD) })
+    v.text_box("stitle", "设置", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 28.0 }, title)
+    v.text_box("ltheme", "主题", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 20.0 }, muted_style(mut v, p, font))
+    // Two chips per row: six themes read as a palette instead of a stack of bars.
+    for i in 0..(THEME_N + 1u64) / 2u64 {
+        let a = i * 2u64
+        let b = a + 1u64
+        let row = v.open_row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: GAP })
+        v.button_box("theme", theme_name(a), ui.Sizing.Fill, ui.Sizing.Fill,
+            chip_style(mut v, p, font, a == u.theme), Msg.SetTheme { ix: a })
+        if b < THEME_N {
+            v.button_box("theme", theme_name(b), ui.Sizing.Fill, ui.Sizing.Fill,
+                chip_style(mut v, p, font, b == u.theme), Msg.SetTheme { ix: b })
+        } else {
+            v.spacer("pad", ui.Sizing.Fill, ui.Sizing.Fill)
+        }
+        v.end(move row)
+    }
+    v.text_box("lfont", "字体", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 20.0 }, muted_style(mut v, p, font))
+    for i in 0..(FONT_N + 1u64) / 2u64 {
+        let a = i * 2u64
+        let b = a + 1u64
+        let row = v.open_row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: GAP })
+        v.button_box("font", FONTS[a], ui.Sizing.Fill, ui.Sizing.Fill,
+            chip_style(mut v, p, font, a == u.font_ix), Msg.SetFont { ix: a })
+        if b < FONT_N {
+            v.button_box("font", FONTS[b], ui.Sizing.Fill, ui.Sizing.Fill,
+                chip_style(mut v, p, font, b == u.font_ix), Msg.SetFont { ix: b })
+        } else {
+            v.spacer("pad", ui.Sizing.Fill, ui.Sizing.Fill)
+        }
+        v.end(move row)
+    }
+    let srow = v.open_row("sizerow", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: GAP })
+    v.text_box("lsize", "字号", ui.Sizing.Fill, ui.Sizing.Fill, muted_style(mut v, p, font))
+    let bst = chip_style(mut v, p, font, false)
+    v.button_box("zdown", "−", ui.Sizing.Fixed { pt: 38.0 }, ui.Sizing.Fill, bst, Msg.ZoomOut)
+    let nbuf: [u8; 24] = [0; 24]
+    let pt_txt = fmt_u64(mut nbuf, u.font_pt.to_i64().to_u64())
+    let val = v.style(ui.Style {
+        color: .Some(c(p.text, 1.0)), font, pad: ui.Insets.xy(10.0, 4.0),
+        text_align: .Some(ui.TextAlign.Center),
+    })
+    v.text_box("ptval", pt_txt, ui.Sizing.Hug, ui.Sizing.Fill, val)
+    v.button_box("zup", "+", ui.Sizing.Fixed { pt: 38.0 }, ui.Sizing.Fill, bst, Msg.ZoomIn)
+    v.end(move srow)
+    let close_st = chip_style(mut v, p, font, false)
+    v.button_box("sclose", "关闭", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 30.0 }, close_st, Msg.CloseOverlay)
+    v.end(move card)
+    v.end(move wrap)
+}
+
+fn draw_open_dialog(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
+    let (wrap, card) = centered_card(mut v, p, 560.0)
+    let title = v.style(ui.Style { color: .Some(c(p.text, 1.0)), font: ui.Font.sized(u.font_pt + 2.0, ui.FACE_BOLD) })
+    v.text_box("otitle", "打开日志文件", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 26.0 }, title)
+    let st = v.style(ui.Style {
+        bg: .Some(c(p.bg, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        color: .Some(c(p.text, 1.0))
+        font
+    })
+    v.field("path", "/path/to/file.log", u.open_text.clone(), ui.FieldSpec {
+        h: ui.Sizing.Fixed { pt: 30.0 }
+        style: st
+        font: Option.Some(font)
+    }, |move text| Msg.OpenText { text: move text })
+    let row = v.open_row("orow", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: GAP })
+    let bst = chip_style(mut v, p, font, false)
+    v.button_box("ocancel", "取消", ui.Sizing.Fill, ui.Sizing.Fill, bst, Msg.CloseOverlay)
+    v.button_box("ook", "打开", ui.Sizing.Fill, ui.Sizing.Fill, bst, Msg.OpenCommit)
+    v.end(move row)
+    v.end(move card)
+    v.end(move wrap)
+}
+
+fn draw_about(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
+    let (wrap, card) = centered_card(mut v, p, 520.0)
+    let title = v.style(ui.Style { color: .Some(c(p.text, 1.0)), font: ui.Font.sized(u.font_pt + 2.5, ui.FACE_BOLD) })
+    v.text_box("atitle", "LogView", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 28.0 }, title)
+    let sub = v.style(ui.Style { color: .Some(c(p.subtle, 1.0)), font })
+    v.text_box("asub", "只读日志查看器  ·  mmap 虚拟滚动  ·  Blood 语言", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 22.0 }, sub)
+    about_row(mut v, p, font, "Ctrl+F", "聚焦搜索框")
+    about_row(mut v, p, font, "Ctrl+C", "复制选中行")
+    about_row(mut v, p, font, "Ctrl+A", "全选整个文件")
+    about_row(mut v, p, font, "Ctrl+Q", "退出")
+    about_row(mut v, p, font, "Ctrl++ / −", "放大 / 缩小")
+    about_row(mut v, p, font, "Ctrl+滚轮", "缩放")
+    about_row(mut v, p, font, "Ctrl+0", "重置缩放")
+    about_row(mut v, p, font, "F11", "全屏 / 退出全屏")
+    about_row(mut v, p, font, "PageUp / Down", "翻页")
+    about_row(mut v, p, font, "Home / End", "文件开头 / 结尾")
+    about_row(mut v, p, font, "↑ / ↓", "上下移动一行")
+    about_row(mut v, p, font, "Shift+↑ / ↓", "扩展选区")
+    about_row(mut v, p, font, "点击 / Shift+点击", "选中一行 / 一段")
+    about_row(mut v, p, font, "Esc", "关闭菜单或对话框")
+    let bst = chip_style(mut v, p, font, false)
+    v.button_box("aclose", "关闭", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 30.0 }, bst, Msg.CloseOverlay)
+    v.end(move card)
+    v.end(move wrap)
+}
+
+/// One shortcut line of the About card: the keys in a fixed left column, the meaning right.
+fn about_row(mut v: ui.View<Msg>, p: Pal, font: ui.Font, keys: str, what: str) {
+    let row = v.open_row(keys, ui.Box { w: .Fill, h: .Fixed { pt: row_h(PT_DEFAULT) } })
+    let kst = v.style(ui.Style {
+        color: .Some(c(p.accent, 1.0)), font
+        pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    })
+    v.text_box("k", keys, ui.Sizing.Fixed { pt: 160.0 }, ui.Sizing.Fill, kst)
+    let dst = v.style(ui.Style { color: .Some(c(p.muted, 1.0)), font })
+    v.text_box("d", what, ui.Sizing.Fill, ui.Sizing.Fill, dst)
+    v.end(move row)
+}
+
+/// An opaque, centred card of fixed width `w`. Returns the (outer, card) groups; the caller
+/// closes the card then the outer one.
+fn centered_card(mut v: ui.View<Msg>, p: Pal, w: f32) -> (ui.Group, ui.Group) {
+    // A `Col` is what centres: `Stack` children are pinned to the top-left corner.
+    let wrap = v.open_col("fit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 10.0
+        pad: ui.Insets.all(14.0)
+        shadow_blur: 28.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.4
+    })
+    let card = v.open_col("card", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 6.0, style: card_st })
+    (move wrap, move card)
+}
+
+fn muted_style(mut v: ui.View<Msg>, p: Pal, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c(p.muted, 1.0)), font })
+}
+
+fn chip_style(mut v: ui.View<Msg>, p: Pal, font: ui.Font, on: bool) -> ui.StyleId {
+    let bg = if on { c(p.accent, 0.85) } else { c(p.bg, 1.0) }
+    v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(c(p.border, 1.0))
+        pressed_bg: .Some(c(p.accent, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 4.0)
+        color: .Some(c(p.text, 1.0))
+        font
+    })
+}
+
+// ---------------------------------------------------------------- update
+
+fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Msg>)
+    -> (ui.Cmds<Msg>, Option<str>) needs { ui.WindowHost, std.os.Libc }
+{
+    let reload: Option<str> = .None
+    u.note = ""
+    match msg {
+        .Query { text } => {
+            let more = Doc.start_search(mut d, move text, true)
+            d.scroll = 0.0
+            d.hit_scroll = 0.0
+            d.sel = std.u64.MAX
+            d.cur_line = std.u64.MAX
+            d.sel_to = std.u64.MAX
+            if more { cmds.after(std.time.millis(1), Msg.Step) }
+        }
+        .Step => {
+            if Doc.search_step(mut d) { cmds.after(std.time.millis(1), Msg.Step) }
+        }
+        .Wheel { dy } => {
+            d.scroll = clamp_scroll(d.scroll + dy, Doc.line_count(d), row_h(u.font_pt), d.vh)
+        }
+        .HitWheel { dy } => {
+            d.hit_scroll = clamp_scroll(d.hit_scroll + dy, Doc.hit_count(d), row_h(u.font_pt), d.hit_vh)
+        }
+        .Jump { hit } => {
+            let line = Doc.hit_line(d, hit)
+            let lf = if line > 2u64 { line - 2u64 } else { 0u64 }
+            d.scroll = clamp_scroll(lf.to_f32() * row_h(u.font_pt), Doc.line_count(d), row_h(u.font_pt), d.vh)
+            d.sel = hit
+            d.cur_line = line
+            d.sel_to = line
+        }
+        .FocusSearch => { cmds.focus(search_id()) }
+        .Page { down } => {
+            let step = d.vh * 0.9
+            let target = if down { d.scroll + step } else { d.scroll - step }
+            d.scroll = clamp_scroll(target, Doc.line_count(d), row_h(u.font_pt), d.vh)
+        }
+        .Edge { end } => {
+            let rh = row_h(u.font_pt)
+            let far = Doc.line_count(d).to_f32() * rh
+            d.scroll = clamp_scroll(if end { far } else { 0.0 }, Doc.line_count(d), rh, d.vh)
+        }
+        .Pick { line, extend } => {
+            if extend && d.cur_line != std.u64.MAX {
+                d.sel_to = line
+            } else {
+                d.cur_line = line
+                d.sel_to = line
+            }
+        }
+        .Quit => { cmds.quit() }
+        .ToggleFullscreen => {
+            if u.fs {
+                u.fs = false
+                cmds.fullscreen()
+                // Wayland's unset arrives as a size-less configure, so ask again shortly after:
+                // by then the compositor has restored the window and the viewport is ours to set.
+                cmds.after(std.time.millis(150), Msg.RestoreSize)
+            } else {
+                u.fs = true
+                u.pre_fs_w = u.vp_w
+                u.pre_fs_h = u.vp_h
+                cmds.fullscreen()
+            }
+        }
+        .RestoreSize => {
+            // Only when the viewport is still the full-screen one: a compositor that named a size
+            // in its configure has already told the toolkit where the window went.
+            if u.pre_fs_w > 0.0 && u.pre_fs_h > 0.0 && u.vp_w == u.fs_w && u.vp_h == u.fs_h {
+                ui.WindowHost.set_logical_size(host, u.pre_fs_w.to_u32(), u.pre_fs_h.to_u32())
+            }
+        }
+        .Menu { ix } => {
+            if u.overlay == 1u64 && u.menu == ix {
+                u.overlay = 0u64
+            } else {
+                u.overlay = 1u64
+                u.menu = ix
+            }
+        }
+        .CloseOverlay => { u.overlay = 0u64 }
+        .OpenDialog => {
+            u.overlay = 3u64
+            if u.open_text.len() == 0u64 { u.open_text = d.path.clone() }
+            cmds.focus(ui.key("root").child("path"))
+        }
+        .OpenText { text } => { u.open_text = text }
+        .OpenCommit => {
+            u.overlay = 0u64
+            if u.open_text.len() > 0u64 { reload = Option.Some(u.open_text.clone()) }
+        }
+        .Reload => {
+            u.overlay = 0u64
+            if d.path.len() > 0u64 { reload = Option.Some(d.path.clone()) }
+        }
+        .Copy => {
+            u.overlay = 0u64
+            let text = copy_text(d)
+            if text.len() > 0u64 {
+                if ui.engine.host_clipboard_write(host, text) {
+                    u.note = note_of("已复制 ", line_count_of(text))
+                } else {
+                    u.note = "剪贴板写入失败"
+                }
+            } else {
+                u.note = "没有选中行"
+            }
+        }
+        .CopyHits => {
+            u.overlay = 0u64
+            let text = copy_hits(d)
+            if text.len() > 0u64 {
+                if ui.engine.host_clipboard_write(host, text) {
+                    u.note = note_of("已复制 ", Doc.hit_count(d))
+                } else {
+                    u.note = "剪贴板写入失败"
+                }
+            } else {
+                u.note = "没有可复制的匹配"
+            }
+        }
+        .LineStep { down } => {
+            let rh = row_h(u.font_pt)
+            let dy = if down { rh } else { 0.0 - rh }
+            d.scroll = clamp_scroll(d.scroll + dy, Doc.line_count(d), rh, d.vh)
+        }
+        .SelectAll => {
+            u.overlay = 0u64
+            let n = Doc.line_count(d)
+            if n > 0u64 {
+                d.cur_line = 0u64
+                d.sel_to = n - 1u64
+            }
+        }
+        .Extend { end } => {
+            let n = Doc.line_count(d)
+            if n > 0u64 {
+                let anchor = if d.cur_line == std.u64.MAX { 0u64 } else { d.cur_line }
+                let from = if d.sel_to == std.u64.MAX { anchor } else { d.sel_to }
+                d.cur_line = anchor
+                d.sel_to = if end {
+                    if from + 1u64 >= n { n - 1u64 } else { from + 1u64 }
+                } else {
+                    if from == 0u64 { 0u64 } else { from - 1u64 }
+                }
+            }
+        }
+        .ClearSel => {
+            u.overlay = 0u64
+            d.cur_line = std.u64.MAX
+            d.sel_to = std.u64.MAX
+        }
+        .Settings => { u.overlay = 2u64 }
+        .About => { u.overlay = 4u64 }
+        .ZoomWheel { dy } => {
+            u.zoom_accum = u.zoom_accum + dy
+            while u.zoom_accum >= ZOOM_WHEEL_STEP {
+                u.zoom_accum = u.zoom_accum - ZOOM_WHEEL_STEP
+                set_pt(mut u, u.font_pt + PT_STEP)
+            }
+            while u.zoom_accum <= 0.0 - ZOOM_WHEEL_STEP {
+                u.zoom_accum = u.zoom_accum + ZOOM_WHEEL_STEP
+                set_pt(mut u, u.font_pt - PT_STEP)
+            }
+        }
+        .ZoomIn => { set_pt(mut u, u.font_pt + PT_STEP) }
+        .ZoomOut => { set_pt(mut u, u.font_pt - PT_STEP) }
+        .ZoomReset => { set_pt(mut u, PT_DEFAULT) }
+        .SetTheme { ix } => { set_theme(mut u, host, ix) }
+        .SetFont { ix } => { set_font(mut u, host, ix) }
+        .NextTheme => { set_theme(mut u, host, (u.theme + 1u64) % THEME_N) }
+        .Grip { start } => {
+            if start {
+                u.grip_w = u.vp_w
+                u.grip_h = u.vp_h
+            }
+            let want = if start { u.cursor } else { 0u32 }
+            u.cursor = want
+            let _ = ui.WindowHost.set_cursor(host, want)
+        }
+        .GripMove { dx, dy } => {
+            if !u.fs && u.grip_w > 0.0 && u.grip_h > 0.0 {
+                let (nw, nh) = grip_size(u.grip_w, u.grip_h, dx, dy)
+                ui.WindowHost.set_logical_size(host, nw.to_u32(), nh.to_u32())
+            }
+        }
+        .GripHover { kind } => {
+            if u.cursor != kind {
+                u.cursor = kind
+                let _ = ui.WindowHost.set_cursor(host, kind)
+            }
+        }
+    }
+    (move cmds, move reload)
+}
+
+fn line_count_of(s: str) -> u64 {
+    let n: u64 = 1u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 10u8 { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+fn note_of(prefix: str, n: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(prefix)
+    b.push_u64(n)
+    b.push_str(" 行")
+    b.finish()
+}
+
+fn set_pt(mut u: Ui, want: f32) {
+    let v = if want < PT_MIN { PT_MIN } else if want > PT_MAX { PT_MAX } else { want }
+    u.font_pt = v
+}
+
+fn set_theme(mut u: Ui, host: u64, ix: u64) needs { ui.WindowHost } {
+    let n = if ix >= THEME_N { 0u64 } else { ix }
+    u.theme = n
+    if host != 0u64 {
+        let _ = ui.WindowHost.set_theme(host, if pal_of(n).light { 1u64 } else { 0u64 })
+    }
+}
+
+/// The face slot the log rows are drawn in: the registered user slot once a family was chosen,
+/// otherwise the toolkit's mono slot.
+/// The face slot the log rows are drawn in. Every family the viewer offers — including the
+/// default — is registered into `ui.FACE_USER`, because the Linux text backend refuses to
+/// overwrite a system slot such as `FACE_MONO`.
+fn log_face(u: Ui) -> u8 {
+    let _ = u
+    ui.FACE_USER
+}
+
+fn set_font(mut u: Ui, host: u64, ix: u64) needs { ui.WindowHost } {
+    let n = if ix >= FONT_N { 0u64 } else { ix }
+    u.font_ix = n
+    if host != 0u64 {
+        let b = std.bytes.of_str(FONTS[n])
+        let _ = ui.WindowHost.font(host, ui.FACE_USER.to_u64(), b.view_of(), 0u64)
+    }
+}
+
+/// The selected lines joined by newlines (or the line under the caret when only one is marked).
+fn copy_text(d: Doc) -> str {
+    let (lo, hi) = Doc.selection(d)
+    if lo == std.u64.MAX || lo > hi { return "" }
+    let b = std.text.Builder.new()
+    let i = lo
+    while i <= hi {
+        if i > lo { b.push_str("\n") }
+        b.push_str(Doc.line_text(d, i, MAX_LINE))
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+/// Every hit line's text joined by newlines.
+fn copy_hits(d: Doc) -> str {
+    let n = Doc.hit_count(d)
+    if n == 0u64 { return "" }
+    let b = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { b.push_str("\n") }
+        b.push_str(Doc.line_text(d, Doc.hit_line(d, i), MAX_LINE))
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
+    needs { ui.WindowHost, std.os.Libc }
+{
+    let d: Doc = std.hot.box_take<Doc>(s.doc)
+    let u: Ui = std.hot.box_take<Ui>(s.ui)
+    if u.lock != 0u64 {
+        std.hot.box_put<Doc>(s.doc, move d)
+        std.hot.box_put<Ui>(s.ui, move u)
+        return cmds
+    }
+    let (out, reload) = on_msg(mut d, mut u, s.host, move msg, move cmds)
+    match reload {
+        .Some(path) => {
+            let _ = Doc.close(move d)
+            let nd = Doc.load(path)
+            std.hot.box_put<Doc>(s.doc, move nd)
+        }
+        .None => std.hot.box_put<Doc>(s.doc, move d)
+    }
+    std.hot.box_put<Ui>(s.ui, move u)
+    move out
+}
+
+/// What the command line asked for: a log file, an optional starting query, and the
+/// window size in points (`0.0` means "use the default").
+struct Args {
+    path: str = ""
+    query: str = ""
+    w: f32 = 0.0
+    h: f32 = 0.0
+    panel: u64 = 0u64
+    menu: u64 = 0u64
+    lock: u64 = 0u64
+    theme: u64 = 0u64
+    font: u64 = 0u64
+    pt: f32 = PT_DEFAULT
+}
+
+/// "1100x720" -> (1100.0, 720.0); `(0.0, 0.0)` when the text is not a size.
+fn parse_size(s: str) -> (f32, f32) {
+    if s.len() == 0u64 { return (0.0, 0.0) }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    let x: u64 = s.len()
+    while i < b.len {
+        if b[i] == 'x' { x = i }
+        i = i + 1u64
+    }
+    if x == 0u64 || x + 1u64 >= b.len { return (0.0, 0.0) }
+    (digits_to_f32(b, 0u64, x), digits_to_f32(b, x + 1u64, b.len))
+}
+
+/// `b[from..to]` as a decimal number, or `0.0` when it holds anything but digits.
+fn digits_to_f32(b: [u8], from: u64, to: u64) -> f32 {
+    let acc: u64 = 0u64
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return 0.0 }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        i = i + 1u64
+    }
+    if from == to { 0.0 } else { acc.to_f32() }
+}
+
+/// Parses `logview [--query TEXT] <file.log>`; flags belonging to the UI shell
+/// (`--headless-render`, `--frames`) are skipped together with their values.
+/// `s` read as a small unsigned decimal; any non-digit yields 0.
+fn u64s_to_u64(s: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return 0u64 }
+        n = n * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    n
+}
+
+fn parse_args(args: Vec<str>) -> Args {
+    let out = Args {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--query" && i + 1u64 < args.len() {
+            out.query = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--size" && i + 1u64 < args.len() {
+            let (w, h) = parse_size(args[i + 1u64])
+            out.w = w
+            out.h = h
+            i = i + 2u64
+        } else if a == "--theme" && i + 1u64 < args.len() {
+            out.theme = u64s_to_u64(args[i + 1u64])
+            out.panel = out.panel
+            i = i + 2u64
+        } else if a == "--font" && i + 1u64 < args.len() {
+            out.font = u64s_to_u64(args[i + 1u64])
+            i = i + 2u64
+        } else if a == "--zoom" && i + 1u64 < args.len() {
+            let (zw, _) = parse_size(args[i + 1u64])
+            out.pt = if zw > 0.0 { zw } else { PT_DEFAULT }
+            i = i + 2u64
+        } else if a == "--lock" {
+            out.lock = 1u64
+            i = i + 1u64
+        } else if a == "--panel" && i + 1u64 < args.len() {
+            let pv = args[i + 1u64]
+            if pv == "settings" { out.panel = 2u64 }
+            else if pv == "open" { out.panel = 3u64 }
+            else if pv == "about" { out.panel = 4u64 }
+            else if pv == "menu" { out.panel = 1u64 }
+            else if pv == "menuview" { out.panel = 1u64; out.menu = 2u64 }
+            i = i + 2u64
+        } else if a == "--headless-render" || a == "--frames" {
+            i = i + 2u64
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            i = i + 1u64
+        } else {
+            if out.path.len() == 0u64 { out.path = a.clone() }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemEnv, ui.WindowHost } {
+        let a = parse_args(std.os.args())
+        let d = Doc.load(a.path)
+        if a.query.len() > 0u64 {
+            let _ = Doc.start_search(mut d, a.query.clone(), true)
+            while Doc.search_step(mut d) {}
+        }
+        let h = match std.hot.try_box_new<Doc>(move d) {
+            .Ok(handle) => handle
+            .Err(bad) => { let _ = Doc.close(move bad); return 1u8 }
+        }
+        let uh = match std.hot.try_box_new<Ui>(Ui {
+            overlay: a.panel
+            menu: a.menu
+            lock: if a.panel != 0u64 { a.panel } else { a.lock }
+            theme: a.theme
+            font_ix: a.font
+            font_pt: a.pt
+        }) {
+            .Ok(handle) => handle
+            .Err(_) => {
+                let _ = Doc.close(move_doc_empty());
+                return 1u8
+            }
+        }
+        let win_w = if a.w > 0.0 { a.w } else { 1100.0 }
+        let win_h = if a.h > 0.0 { a.h } else { 720.0 }
+        let sh = ui.Window.open(win_w, win_h, "LogView", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() {
+            match std.hot.try_box_into_inner<Doc>(h) {
+                .Some(bad) => { let _ = Doc.close(move bad) }
+                .None => ()
+            }
+            std.hot.box_drop<Ui>(uh)
+            return 2u8
+        }
+        let host = sh.host_handle()
+        // The log rows always draw in `FACE_USER`, so the starting family must be registered
+        // before the first frame.
+        let start_ix = if a.font >= FONT_N { 0u64 } else { a.font }
+        let fb = std.bytes.of_str(FONTS[start_ix])
+        let _ = ui.WindowHost.font(host, ui.FACE_USER.to_u64(), fb.view_of(), 0u64)
+        let scene = ui.Scene.new<Msg>(win_w, win_h)
+        let app = App { doc: h, ui: uh, host }
+        sh.run_with(mut scene, mut app, 16u64, draw, on)
+        sh.close()
+        std.hot.box_drop<Ui>(uh)
+        match std.hot.try_box_into_inner<Doc>(h) {
+            .Some(done) => { let _ = Doc.close(move done) }
+            .None => ()
+        }
+        0u8
+    }
+}
+
+fn move_doc_empty() -> Doc { Doc.from_vec(Vec.with_capacity<u8>(0u64)) }
+
