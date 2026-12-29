@@ -3,9 +3,9 @@ Package {
     version: "0.1.0"
     entry: "logview.main"
     deps: [
-        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
-        Dep { name: "motion", source: .Blood }
+        // `ui` is a workspace member (vendor/ui): the copy carries the two Wayland toplevel
+        // requests the window's own grips call.
+        Dep { name: "ui", allow_ffi: true }
     ]
     ffi: Ffi {}
 }

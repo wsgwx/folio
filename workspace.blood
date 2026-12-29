@@ -1,0 +1,7 @@
+/// The logview workspace: the app plus a vendored copy of the `ui` toolkit and its sibling
+/// packages. The copy differs from the lockstep v0.0.25 packages only by the two Wayland
+/// requests (`xdg_toplevel_move` / `xdg_toplevel_resize`) that a drag on the window grip needs,
+/// which the published package does not expose.
+Workspace {
+    members: [".", "vendor/abi", "vendor/color", "vendor/gpu", "vendor/motion", "vendor/ui.authority", "vendor/ui.doc", "vendor/ui.handoff", "vendor/ui.render_plan", "vendor/ui.tokens", "vendor/ui"]
+}

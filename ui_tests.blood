@@ -697,26 +697,38 @@ priv fn button_id_by_label(mut w: ui.Scene<logview.Msg>, label: str) -> ui.Id {
     ui.Id.none()
 }
 
-test "dragging the window edge grip asks for a new size and clamps at the minimum" {
+test "a grip drag starts the compositor's own resize, not an app-computed size" {
     provide { std.os.Libc, ui.WindowHost } {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
         let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        w.input_with(mut app, ui.Input.Down { x: 699.0, y: 399.0 }, logview.draw, logview.on)
-        w.input_with(mut app, ui.Input.Move { x: 680.0, y: 380.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        // The right-edge grip owns the last GRIP points of the viewport: pressing it starts a drag
+        // whose message asks the compositor for an east-west resize (the edge bitmask travels in
+        // the message; the app no longer computes a size at all).
+        w.input_with(mut app, ui.Input.Down { x: 699.0, y: 200.0 }, logview.draw, logview.on)
+        assert w.is_dragging()
+        w.input_with(mut app, ui.Input.Move { x: 680.0, y: 200.0 }, logview.draw, logview.on)
+        w.input_with(mut app, ui.Input.Up { x: 680.0, y: 200.0 }, logview.draw, logview.on)
         let u = ui_state(uh)
-        assert u.grip_w == 700.0
-        assert u.grip_h == 400.0
+        assert u.last_edge == 8u32
         ui_put(uh, move u)
-        w.input_with(mut app, ui.Input.Up { x: 680.0, y: 380.0 }, logview.draw, logview.on)
-        let (nw, nh) = logview.grip_size(700.0, 400.0, -2000.0, -2000.0)
-        assert nw == 420.0
-        assert nh == 240.0
-        let (bw, bh) = logview.grip_size(700.0, 400.0, 60.0, 30.0)
-        assert bw == 760.0
-        assert bh == 430.0
+        // The bottom edge asks for the north-south bit instead.
+        w.input_with(mut app, ui.Input.Down { x: 200.0, y: 399.0 }, logview.draw, logview.on)
+        assert w.is_dragging()
+        w.input_with(mut app, ui.Input.Up { x: 200.0, y: 399.0 }, logview.draw, logview.on)
+        let u2 = ui_state(uh)
+        assert u2.last_edge == 2u32
+        ui_put(uh, move u2)
+        // The empty middle of the menu bar is the window's drag handle: it asks for a move.
+        let gr = w.rect_of(ui.key("root").child("main").child("menubar").child("grow")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        w.input_with(mut app, ui.Input.Down { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, logview.draw, logview.on)
+        assert w.is_dragging()
+        w.input_with(mut app, ui.Input.Up { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, logview.draw, logview.on)
+        let u3 = ui_state(uh)
+        assert u3.last_edge == logview.EDGE_MOVE
+        assert u3.last_edge == 0u32
+        ui_put(uh, move u3)
         close_app(h, uh)
     }
 }
@@ -728,4 +740,5 @@ priv fn label_len(mut w: ui.Scene<logview.Msg>, id: ui.Id) -> u32 {
         .None => 0u32
     }
 }
+
 

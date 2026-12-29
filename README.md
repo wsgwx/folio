@@ -90,7 +90,8 @@ The layout is kate-like, top to bottom: **menu bar**, **log view**, **search fie
 | `Ctrl+Q` / `Esc` | Quit / close the open panel. |
 | Wheel | Scroll the log (over the log) or the matches (over the panel). |
 | Ctrl + Wheel | Zoom in / out. |
-| Drag the right / bottom edge | Resize the window. |
+| Drag any window edge | Resize the window. |
+| Drag the empty menu bar | Move the window. |
 | Click / Shift+click | Select a line / extend the selection. |
 
 `F11` (or the 全屏 button at the top right) toggles full screen. Leaving full screen asks for
@@ -98,13 +99,26 @@ the pre-full-screen window size back: a Wayland compositor answers `unset_fullsc
 `configure(0, 0)`, i.e. "pick your own size", which the toolkit shell leaves alone, so without
 the explicit `set_logical_size` the window would keep the full-screen viewport and look gone.
 
-The window is freely resizable. Because this GNOME/Wayland session exposes no
-`xdg-decoration` server, the window has no compositor frame to drag, so it draws its own
-resize grips: a 6pt invisible strip along the right edge and along the bottom edge, with three
-dots in the bottom-right corner as the "drag me" tell. Hovering one sets the resize cursor;
-dragging one asks the host for `start size + pointer delta`, clamped to 420×240 pt. Everything
-reflows with the window: the log view and the match panel split the remaining height and both
-recompute how many rows are on screen.
+### Moving and resizing the window
+
+This GNOME/Wayland session exposes no `xdg-decoration`, so the compositor draws no frame and no
+title bar: there is no border to grab, and a client that wants its window moved or stretched has
+to ask for it. Both requests are missing from the published `ui` package, so `vendor/ui` is a
+copy of it patched with `blood_ui_toplevel_drag` (Wayland `xdg_toplevel_move` /
+`xdg_toplevel_resize`, using the serial of the pointer press that is still held).
+
+On that, the app draws its own handles:
+
+- a 6pt invisible strip along each of the **four** window edges. Hovering one sets the resize
+  cursor; pressing one asks the compositor to run the interactive resize of that edge, so the
+  window follows the pointer the way any decorated window would (and the compositor enforces the
+  420×240 pt minimum asked for at window open).
+- three dots in the bottom-right corner as the "drag me" tell.
+- the empty middle of the **menu bar** is the move handle: dragging it asks the compositor for an
+  interactive move.
+
+Everything reflows with the window: the log view and the match panel split the remaining height
+and both recompute how many rows are on screen.
 
 ### Chinese support
 
@@ -187,12 +201,15 @@ stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
 
 ```
 ~/Blood/logview/
-  package.blood     package manifest (deps: ui, ui.app, motion)
-  package.lock      locked dependency versions
+  workspace.blood   workspace: the app plus the vendored ui packages
+  package.blood     package manifest (dep: ui, from the workspace)
+  package.lock      locked dependency versions (the vendored packages are local)
   doc.blood         data layer: mmap, line index, incremental search, windowing, selection
   doc_tests.blood   7 data-layer tests
   main.blood        UI layer: draw + messages, themes, fonts, shortcuts, CLI parsing
-  ui_tests.blood    21 UI tests driven by a headless ui.Scene
+  ui_tests.blood    22 UI tests driven by a headless ui.Scene
+  vendor/ui/        copy of the ui toolkit, patched with the Wayland toplevel move/resize
+  vendor/…          the ui sibling packages it needs (abi, color, gpu, motion, ui.*)
   LICENSE           MIT
   logview           built binary (git-ignored)
 ```
@@ -200,6 +217,6 @@ stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
 Tests run without a window or GPU:
 
 ```sh
-blood test                                     # all 28
+blood test                                     # all 29
 blood test -k "straddles" --show-output        # one test
 ```

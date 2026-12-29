@@ -23,6 +23,13 @@ priv const GUT_GAP: f32 = 10.0
 /// Invisible grab strips along the window's right and bottom edges, for a self-resizing window
 /// whose compositor gives it no frame to drag (GNOME Wayland has no xdg-decoration server).
 priv const GRIP: f32 = 6.0
+/// `xdg_toplevel_resize_edge` bits: the edge or corner a grip drag hands to the compositor.
+pub const EDGE_TOP: u32 = 1u32
+pub const EDGE_BOTTOM: u32 = 2u32
+pub const EDGE_LEFT: u32 = 4u32
+pub const EDGE_RIGHT: u32 = 8u32
+/// Not a resize edge: asks the compositor for an interactive move instead.
+pub const EDGE_MOVE: u32 = 0u32
 /// Smallest size a grip drag will leave the window.
 priv const WIN_MIN_W: f32 = 420.0
 priv const WIN_MIN_H: f32 = 240.0
@@ -157,11 +164,10 @@ struct Ui {
     fs_h: f32 = 0.0
     pre_fs_w: f32 = 0.0
     pre_fs_h: f32 = 0.0
-    /// Window size when a grip drag started, so a drag is `start + delta` from a fixed base.
-    grip_w: f32 = 0.0
-    grip_h: f32 = 0.0
     /// Cursor the pointer asks for right now: 0 default, 3 east-west, 4 north-south.
     cursor: u32 = 0u32
+    /// The edge mask of the last grip drag the compositor was asked to run (`0` = a move).
+    last_edge: u32 = 0u32
 }
 
 /// UI state: the handles of the boxed document and UI state, plus the window host handle used for
@@ -216,10 +222,9 @@ enum Msg {
     ZoomWheel { dy: f32 }
     /// Put the pre-full-screen window size back, once the compositor has left full screen.
     RestoreSize
-    /// A window grip drag moved the pointer to `dx`,`dy` from where the drag started.
-    GripMove { dx: f32, dy: f32 }
-    /// A grip drag began (`start`) or ended.
-    Grip { start: bool }
+    /// A window grip drag began on `edges` (an xdg_toplevel_resize_edge bitmask), so the
+    /// compositor takes over the interactive resize.
+    Grip { edges: u32 }
     /// The pointer moved onto a resize grip (`kind` = 3 east-west, 4 north-south) or off it (`0`).
     GripHover { kind: u32 }
     NextTheme
@@ -329,10 +334,10 @@ fn draw_doc(mut v: ui.View<Msg>, mut d: Doc, mut u: Ui) {
     v.end(move root)
 }
 
-/// Resize the window from inside the app: the toolkit's `set_logical_size` only moves the shell
-/// and the GPU target, and on Linux it re-stamps a queued resize but never queues one — so when
-/// nothing is repainting the viewport stays put and the drag does nothing. Sending the matching
-/// `EV_RESIZE` makes the scene see the new size on its next frame (and reflow every list).
+/// Restores the pre-full-screen size. The toolkit's `set_logical_size` only moves the shell and
+/// the GPU target and re-stamps a queued resize but never queues one, so the matching `EV_RESIZE`
+/// is posted too: the scene then sees the new size on its next frame and reflows every list.
+/// (Interactive resize/drag is the compositor's job — see `Msg.Grip`.)
 fn apply_size(host: u64, w: f32, h: f32) needs { ui.WindowHost } {
     let wi = w.to_u32()
     let hi = h.to_u32()
@@ -341,34 +346,32 @@ fn apply_size(host: u64, w: f32, h: f32) needs { ui.WindowHost } {
         wi.to_i64() * 16i64, hi.to_i64() * 16i64)
 }
 
-/// The size a grip drag asks for: the size at drag start plus the pointer delta, never below the
-/// window minimums.
-pub fn grip_size(base_w: f32, base_h: f32, dx: f32, dy: f32) -> (f32, f32) {
-    let w = base_w + dx
-    let h = base_h + dy
-    (if w < WIN_MIN_W { WIN_MIN_W } else { w }, if h < WIN_MIN_H { WIN_MIN_H } else { h })
-}
-
-/// The window's own resize grips. This compositor gives the window no frame to drag, so the
-/// right and bottom edges of the viewport are the handles: a 6pt strip that turns the pointer
-/// into a resize arrow and asks the host for a new logical size while it is dragged.
+/// The window's own resize grips. GNOME/Wayland has no `xdg-decoration`, so there is no frame
+/// and no window border to grab: a 6pt strip along each of the four edges is the handle, and a
+/// press on it asks the compositor for the interactive resize of that edge.
 fn draw_grips(mut v: ui.View<Msg>, p: Pal) {
     v.col("grip_col", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
-        grip_strip(mut v, "grip_bottom", false, p)
+        grip_strip(mut v, "grip_bottom", false, EDGE_BOTTOM, p)
     })
     v.row("grip_row", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
-        grip_strip(mut v, "grip_right", true, p)
+        grip_strip(mut v, "grip_right", true, EDGE_RIGHT, p)
+    })
+    v.col("grip_top_col", ui.Box { w: .Fill, h: .Fill, justify: .Start }, |mut v| {
+        grip_strip(mut v, "grip_top", false, EDGE_TOP, p)
+    })
+    v.row("grip_left_row", ui.Box { w: .Fill, h: .Fill, justify: .Start }, |mut v| {
+        grip_strip(mut v, "grip_left", true, EDGE_LEFT, p)
     })
 }
 
-fn grip_strip(mut v: ui.View<Msg>, key: str, vertical: bool, p: Pal) {
+fn grip_strip(mut v: ui.View<Msg>, key: str, vertical: bool, edges: u32, p: Pal) {
     let w = if vertical { ui.Sizing.Fixed { pt: GRIP } } else { ui.Sizing.Fill }
     let h = if vertical { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: GRIP } }
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     v.stack(key, ui.Box { w, h, style: st }, |mut v| {
         // Three short diagonal strokes in the corner, the usual "drag me" tell on a window whose
         // compositor draws no frame of its own.
-        if vertical {
+        if vertical && edges == EDGE_RIGHT {
             // Three dots stepping up-left from the corner: the usual "drag me" tell for a window
             // whose compositor draws no frame of its own.
             let ink = c(p.subtle, 0.55)
@@ -386,9 +389,8 @@ fn grip_strip(mut v: ui.View<Msg>, key: str, vertical: bool, p: Pal) {
         }
         v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
             match ev.kind {
-                ui.DragKind.Start => Option.Some(Msg.Grip { start: true })
-                ui.DragKind.Move => Option.Some(Msg.GripMove { dx: ev.dx, dy: ev.dy })
-                ui.DragKind.End => Option.Some(Msg.Grip { start: false })
+                // The compositor owns the whole drag once it starts, so only the press matters.
+                ui.DragKind.Start => Option.Some(Msg.Grip { edges })
                 _ => Option.None
             }
         })
@@ -443,9 +445,16 @@ fn draw_menubar(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     v.button_box("m_view", "视图", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, view_st, Msg.Menu { ix: 2u64 })
     v.button_box("m_set", "设置", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, set_st, Msg.Menu { ix: 3u64 })
     v.button_box("m_help", "帮助", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, help_st, Msg.Menu { ix: 4u64 })
-    // A quiet right-hand summary of the font, then the full-screen toggle: the top-right corner
-    // is where a window without a compositor frame puts its own controls.
-    v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Hug)
+    // Drag the empty middle of the bar to move the window: where the compositor draws no frame
+    // (GNOME/Wayland has no xdg-decoration), a drag here is the only way to move it.
+    let drag_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.rect("grow", ui.Box { w: .Fill, h: .Fill, style: drag_st })
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        match ev.kind {
+            ui.DragKind.Start => Option.Some(Msg.Grip { edges: EDGE_MOVE })
+            _ => Option.None
+        }
+    })
     let qst = v.style(ui.Style { color: .Some(c(p.muted, 1.0)), font, skip_text_measure: true })
     v.text_box("barq", query_summary(u, p), ui.Sizing.Hug, ui.Sizing.Fill, qst)
     let fs_label = if u.fs { "还原" } else { "全屏" }
@@ -1127,20 +1136,9 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
         .SetTheme { ix } => { set_theme(mut u, host, ix) }
         .SetFont { ix } => { set_font(mut u, host, ix) }
         .NextTheme => { set_theme(mut u, host, (u.theme + 1u64) % THEME_N) }
-        .Grip { start } => {
-            if start {
-                u.grip_w = u.vp_w
-                u.grip_h = u.vp_h
-            }
-            let want = if start { u.cursor } else { 0u32 }
-            u.cursor = want
-            let _ = ui.WindowHost.set_cursor(host, want)
-        }
-        .GripMove { dx, dy } => {
-            if !u.fs && u.grip_w > 0.0 && u.grip_h > 0.0 {
-                let (nw, nh) = grip_size(u.grip_w, u.grip_h, dx, dy)
-                apply_size(host, nw, nh)
-            }
+        .Grip { edges } => {
+            u.last_edge = edges
+            if !u.fs { let _ = ui.WindowHost.toplevel_drag(host, edges) }
         }
         .GripHover { kind } => {
             if u.cursor != kind {
@@ -1385,7 +1383,8 @@ pub fn main() -> u8 {
         }
         let win_w = if a.w > 0.0 { a.w } else { 1100.0 }
         let win_h = if a.h > 0.0 { a.h } else { 720.0 }
-        let sh = ui.Window.open(win_w, win_h, "LogView", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        let sh = ui.Window.open(win_w, win_h, "LogView", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Standard { min_w_pt: WIN_MIN_W, min_h_pt: WIN_MIN_H })
         if !sh.is_open() {
             match std.hot.try_box_into_inner<Doc>(h) {
                 .Some(bad) => { let _ = Doc.close(move bad) }
