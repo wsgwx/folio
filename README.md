@@ -1,13 +1,18 @@
-# logview
+# folio
 
-一个用 [Blood](https://github.com/anomalyco/blood) 语言和它的 `pkg/ui` 写的轻量级日志查看器。
-几百 MB 的日志秒开、滚动流畅、全文件搜索不卡窗口；界面为中文，支持 CJK 等宽字体、选区复制、
-缩放、六套主题、边缘拖动改变窗口大小。
+**Folio** —— 一个能看也能改的文本 / 日志编辑器：几百 MB 的日志秒开、滚动流畅、全文件搜索不卡窗口；
+可以像普通编辑器一样拖选任意字符、打字修改、撤销重做、保存回文件。界面为中文，支持 CJK 等宽
+字体、缩放、六套主题、边缘拖动改变窗口大小。
 
-(A small log viewer written in [Blood](https://github.com/anomalyco/blood) with `pkg/ui`. It
-opens multi-hundred-MB log files instantly, scrolls at a steady frame rate, and searches the
-whole file without freezing the window. The UI is in Chinese; CJK monospace faces, selection
-copy, zoom, six themes and drag-to-resize edges are all built in.)
+(Folio is a log viewer that doubles as a plain text editor, written in
+[Blood](https://github.com/anomalyco/blood) with `pkg/ui`. It opens multi-hundred-MB log files
+instantly, scrolls at a steady frame rate, and searches the whole file without freezing the
+window — and a 256 MB document can be edited in place: drag to select any character range, type,
+undo, save. The UI is in Chinese; CJK monospace faces, zoom, six themes and drag-to-resize edges
+are all built in.)
+
+The name: a *folio* is a leaf of a book or a manuscript page — something you both read and write
+on, which is exactly what this is.
 
 ## Build and run
 
@@ -16,13 +21,13 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC="$HOME/.local/blood-tools/bin/wgpu-clang"   # clang + wgpu-native for pkg/ui
 
 blood check                       # type/ownership check
-blood test                        # 28 tests, no GPU or window needed
+blood test                        # 40 tests, no GPU or window needed
 blood lint                        # 0 findings
-blood build logview.main -o ./logview
+blood build folio.main -o ./folio
 
-./logview /var/log/syslog
-./logview --query ERROR /var/log/syslog
-./logview --size 1400x900 --theme 2 /var/log/syslog
+./folio /var/log/syslog
+./folio --query ERROR /var/log/syslog
+./folio --size 1400x900 --theme 2 /var/log/syslog
 ```
 
 Options:
@@ -42,9 +47,9 @@ Options:
 The layout is kate-like, top to bottom: **menu bar**, **log view**, **search field**,
 **match panel**, **status line**.
 
-- **Menu bar** (in Chinese, like the rest of the UI): `文件` (打开…, 重新载入, 退出), `编辑`
-  (复制选中行, 复制全部匹配, 清除选区), `视图` (放大, 缩小, 重置缩放, 下一个主题, 全屏),
-  `设置` (主题, 字体, 字号), `帮助` (关于 / 快捷键). Each menu drops a card over the window; a
+- **Menu bar** (in Chinese, like the rest of the UI): `文件` (打开…, 保存, 重新载入, 退出), `编辑`
+  (复制, 粘贴, 剪切, 全选, 撤销, 重做, 复制全部匹配, 清除选区), `视图` (放大, 缩小, 重置缩放,
+  下一个主题, 全屏), `设置` (主题, 字体, 字号), `帮助` (关于 / 快捷键). Each menu drops a card over the window; a
   scrim dims everything behind it and clicking the scrim or pressing `Esc` closes it. The menu
   that is open keeps the accent colour, and the right end of the bar shows the current font
   plus the 全屏 / 还原 toggle.
@@ -61,10 +66,24 @@ The layout is kate-like, top to bottom: **menu bar**, **log view**, **search fie
 - **Highlighting**: a hit line gets a faint full-width band and the log text turns bright;
   every occurrence of the query inside a line gets an amber mark sized to the characters it
   covers (counted in display columns, so UTF-8 text such as `处理完成` lines up).
-- **Selection and copy**: click a line to select it, Shift+click to extend, `Ctrl+A` for the
-  whole file. `Ctrl+C` (or Edit → Copy) puts the selected lines on the clipboard — the copy
-  is UTF-8, one line per row, with the trailing newline. `Edit → Copy all matches` copies
-  every hit line instead.
+- **Character-level selection**: the selection is a pair of byte offsets (`anchor` / `caret`),
+  so it starts and ends anywhere inside a line. Drag to select, Shift+click to extend, double
+  click to take the word under the pointer, triple click to take the whole line, `Ctrl+A` for
+  everything. The band on screen is drawn per line from the selection's display columns, and
+  runs to the window edge while the selection continues below. `Ctrl+C` copies exactly the
+  selected bytes. `Edit → Copy all matches` copies every hit line instead.
+- **Editing**: a document up to 256 MB becomes editable: the mapping is copied into an owned
+  buffer the first time you type. Type to replace the selection, `Backspace` / `Delete`, arrow
+  keys / `Home` / `End` / `PageUp` / `PageDown` (with Shift to extend), `Ctrl+Z` / `Ctrl+Shift+Z`
+  to undo and redo, `Ctrl+V` / `Ctrl+X` for the clipboard, and `Ctrl+S` (or 文件 → 保存) to write
+  the buffer back. Saving writes a temporary next to the target and renames it into place, so a
+  failure never leaves a half-written file. Every edit rebuilds the line index, so the gutter,
+  the search hits and the match panel stay consistent with the text. Larger files stay
+  read-only, which is what keeps opening a multi-GB log instant.
+- **Caret and IME**: clicking the log gives it keyboard focus — a caret is drawn on its line and
+  typing goes in. Chinese input works there too: the composition text is drawn in the accent
+  colour at the caret until the IME commits it. While the log view has focus it takes the
+  editing keys; `PageUp` / `Home` / `↑` / `↓` scroll the view when it does not.
 - **Zoom**: `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, Ctrl + the wheel (two notches per point), or the
   size row in Settings. The row height, the gutter, the mark rectangles and the hit panel all
   follow the font size, from 8 to 28 points.
@@ -79,20 +98,23 @@ The layout is kate-like, top to bottom: **menu bar**, **log view**, **search fie
 | Key | Action |
 | --- | --- |
 | `Ctrl+F` | Focus the search field. |
-| `Ctrl+C` | Copy the selected line(s). |
+| `Ctrl+C` / `Ctrl+V` / `Ctrl+X` | Copy / paste / cut the selection. |
 | `Ctrl+A` | Select the whole file. |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo. |
+| `Ctrl+S` | Save. |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset. |
-| `PageUp` / `PageDown` | Move about one viewport. |
-| `Up` / `Down` | Move one row. |
-| `Home` / `End` | Jump to the top / bottom of the file. |
-| Shift+`Up` / Shift+`Down` | Shrink / grow the selection by one line. |
+| `PageUp` / `PageDown` | Move about one viewport (moves the caret when the log has focus). |
+| `Up` / `Down` | Move one row (moves the caret when the log has focus). |
+| `Home` / `End` | Top / bottom of the file (line start / end when the log has focus). |
+| Shift+arrows | Extend the selection. |
 | `F11` | Toggle full screen (also View → Full Screen). |
 | `Ctrl+Q` / `Esc` | Quit / close the open panel. |
 | Wheel | Scroll the log (over the log) or the matches (over the panel). |
 | Ctrl + Wheel | Zoom in / out. |
 | Drag any window edge | Resize the window. |
 | Drag the empty menu bar | Move the window. |
-| Click / Shift+click | Select a line / extend the selection. |
+| Drag / Shift+click | Select any character range. |
+| Double / triple click | Select the word / the whole line. |
 
 `F11` (or the 全屏 button at the top right) toggles full screen. Leaving full screen asks for
 the pre-full-screen window size back: a Wayland compositor answers `unset_fullscreen` with
@@ -147,13 +169,13 @@ Measured on a 400 MB / 3 149 321-line generated log on this machine (`/tmp/big.l
 Against `kate` (KDE 6 default editor) opening the same file, both measured as "launch to the
 point the process stops burning CPU" with the page cache warm:
 
-| | logview | kate |
+| | folio | kate |
 | --- | --- | --- |
 | Load to idle | **0.62 s** | 3.24 s |
 | `VmRSS` | **537 MB** | 1349 MB |
 | `VmPeak` | 1.3 GB | 2.5 GB |
 
-logview keeps the whole file mapped and never copies it (the RSS is the mapping's resident
+folio keeps the whole file mapped and never copies it (the RSS is the mapping's resident
 pages, not a heap copy); kate loads the file into its document buffer and builds an undo
 stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
 
@@ -171,8 +193,15 @@ stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
   scans `query.len - 1` bytes past its end so a match straddling the boundary is still found,
   and hits are recorded as line indexes (`hits` is unique and ascending, so `Doc.is_hit_line`
   is one binary search).
-- `Doc.selection` folds the two ends of the selection (`cur_line`, `sel_to`) into an ordered
-  inclusive range, so a click, a Shift+click and a Ctrl+A all mean the same thing to `copy_text`.
+- `Doc.selection` folds `anchor` and `caret` (byte offsets) into an ordered range, and
+  `Doc.selected_text` hands back exactly those bytes, so a drag, a double click and a `Ctrl+A`
+  all mean the same thing to the clipboard. `Doc.sel_cols` turns the range into the display
+  columns of one line for the band; `Doc.offset_at` / `Doc.col_of` convert a click back to a
+  byte offset.
+- `Doc.insert_text` / `Doc.delete_back` / `Doc.delete_fwd` / `Doc.undo` / `Doc.redo_edit` splice
+  the owned buffer, record an `EditRec` for undo, and rebuild the line index. Before the first
+  edit `Doc` reads the `ReadMap` and never copies it; the edit materialises the buffer once
+  (`Doc.begin_edit`), refused past `EDIT_LIMIT` so a multi-GB file stays read-only.
 - `list_window` + `clamp_scroll` turn a scroll offset into the rows to realize and the
   anchor's top offset, which is what the `ui.ListAt` handed to `open_list` needs.
 
@@ -200,23 +229,24 @@ stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
 ## Layout
 
 ```
-~/Blood/logview/
+~/Blood/folio/
   workspace.blood   workspace: the app plus the vendored ui packages
   package.blood     package manifest (dep: ui, from the workspace)
   package.lock      locked dependency versions (the vendored packages are local)
-  doc.blood         data layer: mmap, line index, incremental search, windowing, selection
-  doc_tests.blood   7 data-layer tests
+  doc.blood         data layer: mmap, line index, incremental search, windowing,
+                     byte selection, editing, undo, save
+  doc_tests.blood   data-layer tests (indexing, search, selection, editing, save)
   main.blood        UI layer: draw + messages, themes, fonts, shortcuts, CLI parsing
-  ui_tests.blood    22 UI tests driven by a headless ui.Scene
+  ui_tests.blood    UI tests driven by a headless ui.Scene (draw, input, overlays)
   vendor/ui/        copy of the ui toolkit, patched with the Wayland toplevel move/resize
   vendor/…          the ui sibling packages it needs (abi, color, gpu, motion, ui.*)
   LICENSE           MIT
-  logview           built binary (git-ignored)
+  folio           built binary (git-ignored)
 ```
 
 Tests run without a window or GPU:
 
 ```sh
-blood test                                     # all 29
+blood test                                     # all 40
 blood test -k "straddles" --show-output        # one test
 ```

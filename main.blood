@@ -1,10 +1,10 @@
-/// `logview`: a light log viewer over a memory-mapped file.
+/// `folio`: a light log viewer over a memory-mapped file.
 ///
 /// Layout (kate-like, top to bottom): menu bar, the log view (a virtual list that declares only
 /// the rows on screen), the search field, the match panel, and a status line. Menus cover file
 /// open/reload, copy, zoom, full screen, themes and fonts. Everything the log view needs costs one
 /// mmap plus one `mask64` sweep, so a multi-hundred-MB file opens instantly and scrolls smoothly.
-namespace logview
+namespace folio
 
 /// Row height at `size_pt` points: the measured line box of the mono face plus a little air.
 fn row_h(size_pt: f32) -> f32 { size_pt * 1.36 }
@@ -168,6 +168,25 @@ struct Ui {
     cursor: u32 = 0u32
     /// The edge mask of the last grip drag the compositor was asked to run (`0` = a move).
     last_edge: u32 = 0u32
+    /// True while the log view holds keyboard focus, so the caret shows and keys edit.
+    ed_focus: bool = false
+    /// True between a pointer press on the log and its release, so a drag selects.
+    dragging: bool = false
+    /// Last IME cursor state pushed to the host (`0` = inactive), to avoid re-sending it.
+    ime_on: u64 = 2u64
+    ime_x: f32 = 0.0
+    ime_y: f32 = 0.0
+    /// IME composition text drawn at the caret until it commits.
+    preedit: str = ""
+    /// Whether an undo / redo is available, so the Edit menu can grey the item out.
+    has_undo: bool = false
+    has_redo: bool = false
+    /// Geometry the caret maths needs, recorded during the last draw: the log list's top and
+    /// left edge, the character cell width and the line-number gutter width.
+    log_x: f32 = 0.0
+    log_y: f32 = 0.0
+    cell_w: f32 = 0.0
+    gut_w: f32 = 0.0
 }
 
 /// UI state: the handles of the boxed document and UI state, plus the window host handle used for
@@ -188,8 +207,25 @@ enum Msg {
     Page { down: bool }
     /// Home / End: jump to the first / last page of the log.
     Edge { end: bool }
-    /// A log line was clicked; `extend` keeps the anchor and moves the far end (Shift+click).
-    Pick { line: u64, extend: bool }
+    /// The pointer selected on the log: `clicks` 0 is a drag, 1 sets the caret, 2 takes the word
+    /// under it, 3 takes the whole line. `extend` keeps the anchor (Shift).
+    Sel { line: u64, col: u64, extend: bool, clicks: u32 }
+    /// The pointer let go of the log, ending a drag selection.
+    SelEnd
+    /// The log view gained or lost keyboard focus.
+    EdFocus { on: bool }
+    /// IME composition text (empty clears it).
+    Preedit { text: str }
+    /// Re-tell the host where the caret is, one tick after a focus change: the toolkit's own IME
+    /// flush runs after the frame that saw the search field blur, and would disable the IME we
+    /// had just turned on for the log view.
+    ImeSync
+    /// A key or character the log editor acts on; `text` carries the inserted text.
+    Ed { op: EdOp, text: str, shift: bool }
+    /// Write the buffer back over the file it came from.
+    SaveFile
+    Paste
+    Cut
     /// The Quit button or Ctrl+Q: close the window.
     Quit
     /// The Fullscreen button or F11: toggle full screen.
@@ -212,12 +248,10 @@ enum Msg {
     ZoomReset
     SetTheme { ix: u64 }
     SetFont { ix: u64 }
-    /// Select every line, so one Ctrl+C copies the whole file.
+    /// Select the whole document, so one Ctrl+C copies everything.
     SelectAll
-    /// Move the log by exactly one row (Up / Down), at the current zoom.
+    /// Scroll the log by exactly one row, at the current zoom.
     LineStep { down: bool }
-    /// Grow or shrink the selection by one line from its far end (Shift+Up / Shift+Down).
-    Extend { end: bool }
     /// The wheel turned with Ctrl (or Cmd) held: zoom by `dy` points of scroll.
     ZoomWheel { dy: f32 }
     /// Put the pre-full-screen window size back, once the compositor has left full screen.
@@ -228,6 +262,25 @@ enum Msg {
     /// The pointer moved onto a resize grip (`kind` = 3 east-west, 4 north-south) or off it (`0`).
     GripHover { kind: u32 }
     NextTheme
+}
+
+/// What a key press means to the log editor.
+@derive(Copy) enum EdOp {
+    Insert
+    Back
+    Del
+    Left
+    Right
+    Up
+    Down
+    Home
+    End
+    PgUp
+    PgDn
+    Top
+    Bottom
+    Undo
+    Redo
 }
 
 fn search_id() -> ui.Id { ui.key("root").child("q") }
@@ -242,7 +295,7 @@ fn adv_cols(lb: [u8], from: u64, to: u64, cols: u64) -> (u64, u64) {
     let c = cols
     let i = from
     while i < lim {
-        if (lb[i] & 0xC0u8) != 0x80u8 { c = c + logview.scalar_cols(std.text.scalar_at(line, i)) }
+        if (lb[i] & 0xC0u8) != 0x80u8 { c = c + folio.scalar_cols(std.text.scalar_at(line, i)) }
         i = i + 1u64
     }
     (lim, c)
@@ -310,6 +363,8 @@ fn draw_doc(mut v: ui.View<Msg>, mut d: Doc, mut u: Ui) {
 
     d.vh = lh
     d.hit_vh = hit_list_h
+    u.has_undo = Doc.can_undo(d)
+    u.has_redo = Doc.can_redo(d)
     d.scroll = clamp_scroll(d.scroll, Doc.line_count(d), rh, lh)
     d.hit_scroll = clamp_scroll(d.hit_scroll, Doc.hit_count(d), rh, hit_list_h)
 
@@ -319,7 +374,7 @@ fn draw_doc(mut v: ui.View<Msg>, mut d: Doc, mut u: Ui) {
     let col_st = v.style(ui.Style { pad: ui.Insets.all(ROOT_PAD) })
     let col = v.open_col("main", ui.Box { w: .Fill, h: .Fill, gap: GAP, style: col_st })
     draw_menubar(mut v, u, p, font)
-    draw_log(mut v, d, u, p, font, num_font, cw, vp.w - ROOT_PAD * 2.0, lh)
+    draw_log(mut v, d, mut u, p, font, num_font, cw, vp.w - ROOT_PAD * 2.0, lh)
     draw_search(mut v, d, p, font)
     draw_hits(mut v, d, u, p, font, num_font, cw, vp.w - ROOT_PAD * 2.0, hh, hit_list_h)
     draw_status(mut v, d, u, p, font)
@@ -462,6 +517,53 @@ fn draw_menubar(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     v.end(move row)
 }
 
+/// Rows one PageUp/PageDown moves the caret: the visible height less one row of overlap.
+fn page_rows(u: Ui, d: Doc) -> u64 {
+    let rh = row_h(u.font_pt)
+    if rh <= 0.0 { return 1u64 }
+    let n = (d.vh / rh).to_i64()
+    if n <= 2 { 1u64 } else { n.to_u64() - 1u64 }
+}
+
+/// Tells the host where the caret is, so the IME pops its candidate box beside it, or turns it
+/// off when the log view does not hold focus. Only pushes when something moved: this runs on
+/// every message, and a Wayland text-input commit per keystroke would be pure noise.
+/// The log list's origin is the root pad plus the fixed menu bar and gap above it; the caret's
+/// row is `top` (the list window's negative offset of the first row) plus its line index.
+fn sync_ime(mut u: Ui, d: Doc, host: u64) needs { ui.WindowHost } {
+    if !u.ed_focus || d.caret == std.u64.MAX {
+        // Only undo what we turned on: the search field may hold the IME instead.
+        if u.ime_on == 1u64 {
+            u.ime_on = 0u64
+            let _ = ui.WindowHost.set_ime_cursor(host, [ui.ImeCursor.inactive()])
+        }
+        return ()
+    }
+    let rh = row_h(u.font_pt)
+    let (line, col) = Doc.caret_pos(d)
+    let (first, _end, top) = list_window(d.scroll, Doc.line_count(d), rh, d.vh)
+    let dy = if line >= first { (line - first).to_f32() } else { 0.0 }
+    let x = ROOT_PAD + u.gut_w + col.to_f32() * u.cell_w
+    let y = ROOT_PAD + MENU_H + GAP + top + dy * rh
+    if u.ime_on == 1u64 && u.ime_x == x && u.ime_y == y { return () }
+    u.ime_on = 1u64
+    u.ime_x = x
+    u.ime_y = y
+    let _ = ui.WindowHost.set_ime_cursor(host, [ui.ImeCursor.at(ui.Rect.new(x, y, 1.5, rh), 0u32, 0u32)])
+}
+
+/// Scrolls just enough to bring the caret's line back into view, so typing and arrows keep
+/// the caret on screen like any editor.
+fn follow_caret(mut d: Doc, u: Ui) {
+    if d.caret == std.u64.MAX { return () }
+    let rh = row_h(u.font_pt)
+    let (r, _) = Doc.caret_pos(d)
+    let top = r.to_f32() * rh
+    let bottom = top + rh
+    if bottom > d.scroll + d.vh { d.scroll = clamp_scroll(bottom - d.vh, Doc.line_count(d), rh, d.vh) }
+    if top < d.scroll { d.scroll = clamp_scroll(top, Doc.line_count(d), rh, d.vh) }
+}
+
 fn query_summary(u: Ui, p: Pal) -> str {
     let _ = p
     if u.note.len() > 0u64 { return u.note.clone() }
@@ -473,7 +575,29 @@ fn query_summary(u: Ui, p: Pal) -> str {
     b.finish()
 }
 
-fn draw_log(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font, num_font: ui.Font,
+/// The line a local `y` inside the log list falls on: `top` is the first row's offset against
+/// the list's top (negative while it is partly scrolled off), so `y - top` is how far down the
+/// realized rows the pointer sits.
+fn log_line_at(y: f32, first: u64, top: f32, rh: f32, rows: u64, list_h: f32) -> u64 {
+    if rows == 0u64 { return 0u64 }
+    let yy = if y < 0.0 { 0.0 } else if y > list_h { list_h } else { y }
+    let rel = yy - top
+    let ix = if rel <= 0.0 || rh <= 0.0 { 0.0 } else { rel / rh }
+    let i = ix.to_i64()
+    let k = if i < 0 { 0u64 } else { i.to_u64() }
+    let r = first + k
+    if r >= rows { rows - 1u64 } else { r }
+}
+
+/// The display column a local `x` inside the log list falls on, past the line-number gutter.
+fn log_col_at(x: f32, gut: f32, cw: f32) -> u64 {
+    if cw <= 0.0 { return 0u64 }
+    let rel = x - gut
+    if rel <= 0.0 { return 0u64 }
+    (rel / cw).to_i64().to_u64()
+}
+
+fn draw_log(mut v: ui.View<Msg>, d: Doc, mut u: Ui, p: Pal, font: ui.Font, num_font: ui.Font,
             cw: f32, list_w: f32, list_h: f32) {
     let rows = Doc.line_count(d)
     let rh = row_h(u.font_pt)
@@ -487,33 +611,39 @@ fn draw_log(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font, num_font:
         radius: 6.0
     })
     let band = c(p.band, 1.0)
-    let cur_band = c(p.cur, 1.0)
+    let sel_bg = c(p.cur, 1.0)
     let mark = c(p.mark, p.mark_a)
     let gutter = c(p.gutter, 1.0)
     let ink = c(p.text, 1.0)
     let qb: [u8] = d.query
     let gut = gutter_w(rows, cw)
-    let (sel_lo, sel_hi) = Doc.selection(d)
+    // Remembered so the caret's screen position can be worked out from a message handler.
+    u.cell_w = cw
+    u.gut_w = gut
+    let (c_line, c_col) = Doc.caret_pos(d)
     let gl = v.open_list("log", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: lst }, at)
     if rows > 0u64 {
         for r in first..end {
             let line = Doc.line_text(d, r, MAX_LINE)
             let lb: [u8] = line
             let hit = Doc.is_hit_line(d, r)
-            let sel = r >= sel_lo && r <= sel_hi
             let g = v.open_stack_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: rh } })
-            v.on_click(Msg.Pick { line: r, extend: false })
-            if sel {
-                let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect.new(0.0, 0.0, list_w, rh)
-                    fill: cur_band
-                })
-            }
             if hit {
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(0.0, 0.0, list_w, rh)
                     fill: band
                 })
+            }
+            let (on, c0, c1, cont) = Doc.sel_cols(d, r)
+            if on {
+                let x0 = gut + c0.to_f32() * cw
+                let x1 = if cont { list_w } else { gut + c1.to_f32() * cw }
+                if x1 > x0 {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(x0, 0.0, x1 - x0, rh)
+                        fill: sel_bg
+                    })
+                }
             }
             let nbuf: [u8; 24] = [0; 24]
             let ns = fmt_u64(mut nbuf, r + 1u64)
@@ -551,12 +681,78 @@ fn draw_log(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font, num_font:
                     font
                 })
             }
+            if u.preedit.len() > 0u64 && r == c_line {
+                let px = gut + c_col.to_f32() * cw
+                let pw = col_of(u.preedit, u.preedit.len()).to_f32() * cw + 8.0
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(px, 1.0, pw, rh - 2.0)
+                    fill: c(p.bg, 1.0)
+                })
+                let _ = v.paint_text(u.preedit, ui.PaintText {
+                    at: ui.Rect.new(px, 0.0, pw, rh)
+                    color: c(p.accent, 1.0)
+                    font
+                })
+            }
+            if u.ed_focus && r == c_line && u.preedit.len() == 0u64 {
+                let cx = gut + c_col.to_f32() * cw
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(cx, 2.0, 1.5, rh - 4.0)
+                    fill: c(p.text, 1.0)
+                })
+            }
             v.end(move g)
         }
     }
     v.end(move gl)
     v.on_input { move ev => match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { .Pass } else {
+                let line = log_line_at(ev.y, first, top, rh, rows, list_h)
+                let col = log_col_at(ev.x, gut, cw)
+                .Send(Msg.Sel { line, col, extend: ev.mods.shift, clicks })
+            }
+        }
+        // A hover move arrives on every pointer motion over the list, so only a move that
+        // belongs to a press (`dragging`) extends the selection.
+        .Move => {
+            if zoom_wheel(ev) || !u.dragging { .Pass } else {
+                let line = log_line_at(ev.y, first, top, rh, rows, list_h)
+                let col = log_col_at(ev.x, gut, cw)
+                .Send(Msg.Sel { line, col, extend: true, clicks: 0u32 })
+            }
+        }
+        .Up { .. } => .Send(Msg.SelEnd),
         .Wheel { dy, .. } => if zoom_wheel(ev) { .Send(Msg.ZoomWheel { dy: 0.0 - dy }) } else { .Send(Msg.Wheel { dy }) }
+        .Key { key, repeat } => {
+            let _ = repeat
+            if ev.mods.ctrl || ev.mods.cmd { .Pass } else {
+                match key {
+                    .Backspace => .Send(Msg.Ed { op: EdOp.Back, text: "", shift: ev.mods.shift }),
+                    .Delete => .Send(Msg.Ed { op: EdOp.Del, text: "", shift: ev.mods.shift }),
+                    .Enter => .Send(Msg.Ed { op: EdOp.Insert, text: "\n", shift: ev.mods.shift }),
+                    .Tab => .Send(Msg.Ed { op: EdOp.Insert, text: "\t", shift: ev.mods.shift }),
+                    .Space => .Send(Msg.Ed { op: EdOp.Insert, text: " ", shift: ev.mods.shift }),
+                    .Left => .Send(Msg.Ed { op: EdOp.Left, text: "", shift: ev.mods.shift }),
+                    .Right => .Send(Msg.Ed { op: EdOp.Right, text: "", shift: ev.mods.shift }),
+                    .Up => .Send(Msg.Ed { op: EdOp.Up, text: "", shift: ev.mods.shift }),
+                    .Down => .Send(Msg.Ed { op: EdOp.Down, text: "", shift: ev.mods.shift }),
+                    .Home => .Send(Msg.Ed { op: EdOp.Home, text: "", shift: ev.mods.shift }),
+                    .End => .Send(Msg.Ed { op: EdOp.End, text: "", shift: ev.mods.shift }),
+                    .PageUp => .Send(Msg.Ed { op: EdOp.PgUp, text: "", shift: ev.mods.shift }),
+                    .PageDown => .Send(Msg.Ed { op: EdOp.PgDn, text: "", shift: ev.mods.shift }),
+                    _ => .Pass
+                }
+            }
+        }
+        .Text { text } => .Send(Msg.Ed { op: EdOp.Insert, text: text.clone(), shift: false }),
+        .Composing { text, caret } => {
+            let _ = caret
+            .Send(Msg.Preedit { text: text.clone() })
+        }
+        .Focus => .Send(Msg.EdFocus { on: true }),
+        .Blur => .Send(Msg.EdFocus { on: false }),
+        .Cancel => .Send(Msg.SelEnd),
         _ => .Pass
     } }
 }
@@ -681,7 +877,6 @@ fn draw_keys(mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
     let ctrl = ui.Mods { ctrl: true }
     let none = ui.Mods {}
-    let shift = ui.Mods { shift: true }
     let ctrl_shift = ui.Mods { ctrl: true, shift: true }
     // Text chords stop at the focused field, so bind them scope-wide: the field still wins for
     // typing, and an unfocused log view gets the shortcut.
@@ -703,14 +898,27 @@ fn draw_keys(mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 97u32 }, cmd, Msg.SelectAll)
     v.key(ui.KeyIn.F { n: 11u8 }, none, Msg.ToggleFullscreen)
     v.key(ui.KeyIn.Escape, none, Msg.CloseOverlay)
+    // These scroll the log when it is not focused; a focused log view answers them first from
+    // its own `on_input` and moves the caret instead.
     v.key(ui.KeyIn.PageUp, none, Msg.Page { down: false })
     v.key(ui.KeyIn.PageDown, none, Msg.Page { down: true })
     v.key(ui.KeyIn.Home, none, Msg.Edge { end: false })
     v.key(ui.KeyIn.End, none, Msg.Edge { end: true })
     v.key(ui.KeyIn.Down, none, Msg.LineStep { down: true })
     v.key(ui.KeyIn.Up, none, Msg.LineStep { down: false })
-    v.key(ui.KeyIn.Down, shift, Msg.Extend { end: true })
-    v.key(ui.KeyIn.Up, shift, Msg.Extend { end: false })
+    // Editing chords: the log view gets them while it holds focus (they fall through from
+    // `on_input`), so a focused search field keeps its own typing.
+    v.key(ui.KeyIn.Char { ch: 122u32 }, ctrl, Msg.Ed { op: EdOp.Undo, text: "", shift: false })
+    v.key(ui.KeyIn.Char { ch: 122u32 }, cmd, Msg.Ed { op: EdOp.Undo, text: "", shift: false })
+    v.key(ui.KeyIn.Char { ch: 122u32 }, ctrl_shift, Msg.Ed { op: EdOp.Redo, text: "", shift: true })
+    v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.Ed { op: EdOp.Redo, text: "", shift: true })
+    v.key(ui.KeyIn.Char { ch: 121u32 }, ctrl, Msg.Ed { op: EdOp.Redo, text: "", shift: false })
+    v.key(ui.KeyIn.Char { ch: 118u32 }, ctrl, Msg.Paste)
+    v.key(ui.KeyIn.Char { ch: 118u32 }, cmd, Msg.Paste)
+    v.key(ui.KeyIn.Char { ch: 120u32 }, ctrl, Msg.Cut)
+    v.key(ui.KeyIn.Char { ch: 120u32 }, cmd, Msg.Cut)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ctrl, Msg.SaveFile)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, cmd, Msg.SaveFile)
 }
 
 // ---------------------------------------------------------------- overlays
@@ -755,14 +963,29 @@ fn draw_menu_panel(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     match u.menu {
         0u64 => {
             menu_item(mut v, p, font, "打开…", Msg.OpenDialog)
+            menu_item(mut v, p, font, "保存    Ctrl+S", Msg.SaveFile)
             menu_item(mut v, p, font, "重新载入", Msg.Reload)
             menu_sep(mut v, p)
             menu_item(mut v, p, font, "退出", Msg.Quit)
         }
         1u64 => {
-            menu_item(mut v, p, font, "复制选中行    Ctrl+C", Msg.Copy)
-            menu_item(mut v, p, font, "复制全部匹配", Msg.CopyHits)
+            menu_item(mut v, p, font, "复制    Ctrl+C", Msg.Copy)
+            menu_item(mut v, p, font, "粘贴    Ctrl+V", Msg.Paste)
+            menu_item(mut v, p, font, "剪切    Ctrl+X", Msg.Cut)
+            menu_item(mut v, p, font, "全选    Ctrl+A", Msg.SelectAll)
             menu_sep(mut v, p)
+            if u.has_undo {
+                menu_item(mut v, p, font, "撤销    Ctrl+Z", Msg.Ed { op: EdOp.Undo, text: "", shift: false })
+            } else {
+                menu_item_off(mut v, p, font, "撤销    Ctrl+Z")
+            }
+            if u.has_redo {
+                menu_item(mut v, p, font, "重做    Ctrl+Shift+Z", Msg.Ed { op: EdOp.Redo, text: "", shift: true })
+            } else {
+                menu_item_off(mut v, p, font, "重做    Ctrl+Shift+Z")
+            }
+            menu_sep(mut v, p)
+            menu_item(mut v, p, font, "复制全部匹配", Msg.CopyHits)
             menu_item(mut v, p, font, "清除选区", Msg.ClearSel)
         }
         2u64 => {
@@ -795,6 +1018,18 @@ fn menu_item(mut v: ui.View<Msg>, p: Pal, font: ui.Font, label: str, move msg: M
         font
     })
     v.button_box(label, label, ui.Sizing.Fill, ui.Sizing.Fixed { pt: std.num.max(24.0, 0.0) }, st, move msg)
+}
+
+/// A menu row that cannot be picked right now (nothing to undo, nothing to redo).
+fn menu_item_off(mut v: ui.View<Msg>, p: Pal, font: ui.Font, label: str) {
+    let st = v.style(ui.Style {
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        color: .Some(c(p.subtle, 1.0))
+        font
+    })
+    // The label doubles as the key: two greyed rows in one menu stay distinct nodes.
+    v.text_box(label, label, ui.Sizing.Fill, ui.Sizing.Fixed { pt: 24.0 }, st)
 }
 
 fn menu_sep(mut v: ui.View<Msg>, p: Pal) {
@@ -886,22 +1121,23 @@ fn draw_open_dialog(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
 fn draw_about(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     let (wrap, card) = centered_card(mut v, p, 520.0)
     let title = v.style(ui.Style { color: .Some(c(p.text, 1.0)), font: ui.Font.sized(u.font_pt + 2.5, ui.FACE_BOLD) })
-    v.text_box("atitle", "LogView", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 28.0 }, title)
+    v.text_box("atitle", "Folio", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 28.0 }, title)
     let sub = v.style(ui.Style { color: .Some(c(p.subtle, 1.0)), font })
-    v.text_box("asub", "只读日志查看器  ·  mmap 虚拟滚动  ·  Blood 语言", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 22.0 }, sub)
+    v.text_box("asub", "日志查看 + 文本编辑  ·  mmap 虚拟滚动  ·  Blood 语言", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 22.0 }, sub)
     about_row(mut v, p, font, "Ctrl+F", "聚焦搜索框")
-    about_row(mut v, p, font, "Ctrl+C", "复制选中行")
-    about_row(mut v, p, font, "Ctrl+A", "全选整个文件")
+    about_row(mut v, p, font, "Ctrl+C / V / X", "复制 / 粘贴 / 剪切")
+    about_row(mut v, p, font, "Ctrl+A", "全选")
+    about_row(mut v, p, font, "Ctrl+Z / Shift+Z", "撤销 / 重做")
+    about_row(mut v, p, font, "Ctrl+S", "保存")
     about_row(mut v, p, font, "Ctrl+Q", "退出")
     about_row(mut v, p, font, "Ctrl++ / −", "放大 / 缩小")
     about_row(mut v, p, font, "Ctrl+滚轮", "缩放")
     about_row(mut v, p, font, "Ctrl+0", "重置缩放")
     about_row(mut v, p, font, "F11", "全屏 / 退出全屏")
-    about_row(mut v, p, font, "PageUp / Down", "翻页")
-    about_row(mut v, p, font, "Home / End", "文件开头 / 结尾")
-    about_row(mut v, p, font, "↑ / ↓", "上下移动一行")
-    about_row(mut v, p, font, "Shift+↑ / ↓", "扩展选区")
-    about_row(mut v, p, font, "点击 / Shift+点击", "选中一行 / 一段")
+    about_row(mut v, p, font, "拖动 / Shift+点击", "选择任意字符区间")
+    about_row(mut v, p, font, "双击 / 三击", "选中单词 / 整行")
+    about_row(mut v, p, font, "PageUp / Down", "翻页（未聚焦时滚动）")
+    about_row(mut v, p, font, "Home / End", "行首 / 行尾（未聚焦时文件首尾）")
     about_row(mut v, p, font, "Esc", "关闭菜单或对话框")
     let bst = chip_style(mut v, p, font, false)
     v.button_box("aclose", "关闭", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 30.0 }, bst, Msg.CloseOverlay)
@@ -975,8 +1211,8 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             d.scroll = 0.0
             d.hit_scroll = 0.0
             d.sel = std.u64.MAX
-            d.cur_line = std.u64.MAX
-            d.sel_to = std.u64.MAX
+            d.anchor = std.u64.MAX
+            d.caret = std.u64.MAX
             if more { cmds.after(std.time.millis(1), Msg.Step) }
         }
         .Step => {
@@ -993,8 +1229,8 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             let lf = if line > 2u64 { line - 2u64 } else { 0u64 }
             d.scroll = clamp_scroll(lf.to_f32() * row_h(u.font_pt), Doc.line_count(d), row_h(u.font_pt), d.vh)
             d.sel = hit
-            d.cur_line = line
-            d.sel_to = line
+            Doc.select_line(mut d, line, false)
+            follow_caret(mut d, u)
         }
         .FocusSearch => { cmds.focus(search_id()) }
         .Page { down } => {
@@ -1007,12 +1243,94 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             let far = Doc.line_count(d).to_f32() * rh
             d.scroll = clamp_scroll(if end { far } else { 0.0 }, Doc.line_count(d), rh, d.vh)
         }
-        .Pick { line, extend } => {
-            if extend && d.cur_line != std.u64.MAX {
-                d.sel_to = line
+        .Sel { line, col, extend, clicks } => {
+            if clicks == 2u32 {
+                let off = Doc.offset_at(d, line, col)
+                let (lo, hi) = Doc.word_at(d, off)
+                Doc.select_bytes(mut d, lo, hi)
+            } else if clicks == 3u32 {
+                Doc.select_line(mut d, line, false)
             } else {
-                d.cur_line = line
-                d.sel_to = line
+                let off = Doc.offset_at(d, line, col)
+                if extend {
+                    if d.anchor == std.u64.MAX { d.anchor = if d.caret == std.u64.MAX { off } else { d.caret } }
+                } else {
+                    d.anchor = off
+                }
+                d.caret = off
+            }
+            // A press starts a drag; a hover move arrives with `clicks` 0 and must keep it going.
+            if clicks > 0u32 { u.dragging = clicks == 1u32 }
+        }
+        .SelEnd => { u.dragging = false }
+        .EdFocus { on } => {
+            u.ed_focus = on
+            if !on { u.preedit = "" }
+            // The search field's blur disables the IME in the frame that follows, so ask again.
+            if on { u.ime_on = 2u64; cmds.after(std.time.millis(1), Msg.ImeSync) }
+        }
+        .ImeSync => { u.ime_on = 2u64 }
+        .Preedit { text } => { u.preedit = move text }
+        .Ed { op, text, shift } => {
+            match op {
+                EdOp.Insert => {
+                    u.preedit = ""
+                    if text.len() > 0u64 { let _ = Doc.insert_text(mut d, move text) }
+                }
+                EdOp.Back => { let _ = Doc.delete_back(mut d) }
+                EdOp.Del => { let _ = Doc.delete_fwd(mut d) }
+                EdOp.Left => Doc.caret_horizontal(mut d, Way.Back, shift)
+                EdOp.Right => Doc.caret_horizontal(mut d, Way.Fwd, shift)
+                EdOp.Up => Doc.caret_vertical(mut d, Way.Back, shift)
+                EdOp.Down => Doc.caret_vertical(mut d, Way.Fwd, shift)
+                EdOp.Home => Doc.caret_line_edge(mut d, Way.Back, shift)
+                EdOp.End => Doc.caret_line_edge(mut d, Way.Fwd, shift)
+                EdOp.PgUp => Doc.caret_page(mut d, Way.Back, page_rows(u, d), shift)
+                EdOp.PgDn => Doc.caret_page(mut d, Way.Fwd, page_rows(u, d), shift)
+                EdOp.Top => Doc.caret_doc_edge(mut d, Way.Back, shift)
+                EdOp.Bottom => Doc.caret_doc_edge(mut d, Way.Fwd, shift)
+                EdOp.Undo => {
+                    if Doc.undo(mut d) { u.note = "" } else { u.note = "没有可撤销的操作" }
+                }
+                EdOp.Redo => {
+                    if Doc.redo_edit(mut d) { u.note = "" } else { u.note = "没有可重做的操作" }
+                }
+            }
+            follow_caret(mut d, u)
+        }
+        .SaveFile => {
+            if d.path.len() == 0u64 {
+                u.note = "没有文件路径，无法保存"
+            } else if Doc.write_to(d, d.path) {
+                Doc.mark_saved(mut d)
+                u.note = "已保存"
+            } else {
+                u.note = "保存失败"
+            }
+        }
+        .Paste => {
+            let got = ui.engine.host_clipboard_read(host)
+            match got {
+                .Some(text) => {
+                    if text.len() > 0u64 {
+                        let _ = Doc.insert_text(mut d, move text)
+                        follow_caret(mut d, u)
+                    }
+                }
+                .None => { u.note = "剪贴板为空" }
+            }
+        }
+        .Cut => {
+            let text = Doc.selected_text(d)
+            if text.len() > 0u64 {
+                if ui.engine.host_clipboard_write(host, text) {
+                    let _ = Doc.delete_back(mut d)
+                    follow_caret(mut d, u)
+                } else {
+                    u.note = "剪贴板写入失败"
+                }
+            } else {
+                u.note = "没有选中内容"
             }
         }
         .Quit => { cmds.quit() }
@@ -1062,7 +1380,7 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
         }
         .Copy => {
             u.overlay = 0u64
-            let text = copy_text(d)
+            let text = Doc.selected_text(d)
             if text.len() > 0u64 {
                 if ui.engine.host_clipboard_write(host, text) {
                     u.note = note_of("已复制 ", line_count_of(text))
@@ -1070,7 +1388,7 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
                     u.note = "剪贴板写入失败"
                 }
             } else {
-                u.note = "没有选中行"
+                u.note = "没有选中内容"
             }
         }
         .CopyHits => {
@@ -1093,29 +1411,12 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
         }
         .SelectAll => {
             u.overlay = 0u64
-            let n = Doc.line_count(d)
-            if n > 0u64 {
-                d.cur_line = 0u64
-                d.sel_to = n - 1u64
-            }
-        }
-        .Extend { end } => {
-            let n = Doc.line_count(d)
-            if n > 0u64 {
-                let anchor = if d.cur_line == std.u64.MAX { 0u64 } else { d.cur_line }
-                let from = if d.sel_to == std.u64.MAX { anchor } else { d.sel_to }
-                d.cur_line = anchor
-                d.sel_to = if end {
-                    if from + 1u64 >= n { n - 1u64 } else { from + 1u64 }
-                } else {
-                    if from == 0u64 { 0u64 } else { from - 1u64 }
-                }
-            }
+            if Doc.byte_len(d) > 0u64 { Doc.select_all(mut d) }
         }
         .ClearSel => {
             u.overlay = 0u64
-            d.cur_line = std.u64.MAX
-            d.sel_to = std.u64.MAX
+            d.anchor = std.u64.MAX
+            d.caret = std.u64.MAX
         }
         .Settings => { u.overlay = 2u64 }
         .About => { u.overlay = 4u64 }
@@ -1147,6 +1448,7 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             }
         }
     }
+    sync_ime(mut u, d, host)
     (move cmds, move reload)
 }
 
@@ -1198,20 +1500,6 @@ fn set_font(mut u: Ui, host: u64, ix: u64) needs { ui.WindowHost } {
         let b = std.bytes.of_str(FONTS[n])
         let _ = ui.WindowHost.font(host, ui.FACE_USER.to_u64(), b.view_of(), 0u64)
     }
-}
-
-/// The selected lines joined by newlines (or the line under the caret when only one is marked).
-fn copy_text(d: Doc) -> str {
-    let (lo, hi) = Doc.selection(d)
-    if lo == std.u64.MAX || lo > hi { return "" }
-    let b = std.text.Builder.new()
-    let i = lo
-    while i <= hi {
-        if i > lo { b.push_str("\n") }
-        b.push_str(Doc.line_text(d, i, MAX_LINE))
-        i = i + 1u64
-    }
-    b.finish()
 }
 
 /// Every hit line's text joined by newlines.
@@ -1293,7 +1581,7 @@ fn digits_to_f32(b: [u8], from: u64, to: u64) -> f32 {
     if from == to { 0.0 } else { acc.to_f32() }
 }
 
-/// Parses `logview [--query TEXT] <file.log>`; flags belonging to the UI shell
+/// Parses `folio [--query TEXT] <file.log>`; flags belonging to the UI shell
 /// (`--headless-render`, `--frames`) are skipped together with their values.
 /// `s` read as a small unsigned decimal; any non-digit yields 0.
 fn u64s_to_u64(s: str) -> u64 {
@@ -1342,6 +1630,7 @@ fn parse_args(args: Vec<str>) -> Args {
             else if pv == "about" { out.panel = 4u64 }
             else if pv == "menu" { out.panel = 1u64 }
             else if pv == "menuview" { out.panel = 1u64; out.menu = 2u64 }
+            else if pv == "menuedit" { out.panel = 1u64; out.menu = 1u64 }
             i = i + 2u64
         } else if a == "--headless-render" || a == "--frames" {
             i = i + 2u64
@@ -1383,7 +1672,7 @@ pub fn main() -> u8 {
         }
         let win_w = if a.w > 0.0 { a.w } else { 1100.0 }
         let win_h = if a.h > 0.0 { a.h } else { 720.0 }
-        let sh = ui.Window.open(win_w, win_h, "LogView", ui.tokens.Theme.Dark,
+        let sh = ui.Window.open(win_w, win_h, "Folio", ui.tokens.Theme.Dark,
             ui.SurfaceMode.Standard { min_w_pt: WIN_MIN_W, min_h_pt: WIN_MIN_H })
         if !sh.is_open() {
             match std.hot.try_box_into_inner<Doc>(h) {

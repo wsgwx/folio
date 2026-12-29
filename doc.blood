@@ -1,7 +1,7 @@
-/// Data layer for `logview`: a read-only mmap of a log file, its line index, and an
+/// Data layer for `folio`: a read-only mmap of a log file, its line index, and an
 /// incremental substring search over the raw bytes. Everything here is plain data plus
 /// `std.bytes` scans, so opening hundreds of MB is a single mmap plus one SIMD sweep.
-namespace logview
+namespace folio
 
 /// Bytes of file scanned per search tick, so a multi-GB file stays interactive.
 pub const SEARCH_CHUNK: u64 = 8u64 * 1024u64 * 1024u64
@@ -38,12 +38,46 @@ pub struct Doc {
     hit_vh: f32 = 0.0
     /// Index into `hits` of the hit the user last jumped to, or `u64.MAX` for none.
     sel: u64 = std.u64.MAX
-    /// Line the user last clicked, or `u64.MAX` for none; the anchor of a selection.
-    cur_line: u64 = std.u64.MAX
-    /// Far end of the selected range, or `u64.MAX` for none. `cur_line..=sel_to` is selected
-    /// (either order), so a plain click leaves the two equal and a Shift+click extends.
-    sel_to: u64 = std.u64.MAX
+    /// Anchor of the selection, a byte offset into the text, or `u64.MAX` when nothing is
+    /// selected. Together with `caret` it names an arbitrary byte range, so a character-level
+    /// selection is just two offsets in either order.
+    anchor: u64 = std.u64.MAX
+    /// The caret: where typing goes and the moving end of the selection. Always a byte offset in
+    /// the text; `u64.MAX` only on a document nobody has placed a caret in yet.
+    caret: u64 = std.u64.MAX
+    /// Owned copy of the bytes once the user changed something. Empty while the document is still
+    /// being read straight out of the mapping, which is what keeps opening a huge log instant.
+    edit: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// True once `edit` holds the document and the mapping is no longer read.
+    editing: bool = false
+    /// True when the buffer differs from the file on disk.
+    dirty: bool = false
+    /// Inverse records of the edits made since the file was opened or saved.
+    undo: Vec<EditRec> = []
+    redo: Vec<EditRec> = []
 }
+
+/// One reversible splice: `del` was removed at `at` and `ins` put in its place, with the
+/// selection to bring back when the edit is undone or redone.
+struct EditRec {
+    at: u64 = 0u64
+    /// The bytes the splice removed, so Undo can put them back.
+    removed: Vec<u8> = []
+    /// The bytes the splice inserted, so Redo can put them back.
+    added: Vec<u8> = []
+    /// Selection before the edit (restored by Undo).
+    anchor: u64 = std.u64.MAX
+    caret: u64 = std.u64.MAX
+    /// Selection after the edit (restored by Redo).
+    anchor2: u64 = std.u64.MAX
+    caret2: u64 = std.u64.MAX
+}
+
+/// Cap on the bytes of one line read back to place a caret from a click or an arrow key.
+pub const LINE_CAP: u64 = 65_536u64
+/// Largest document that edits in memory. Past this the viewer stays read-only, so opening a
+/// multi-GB log never copies it just so it could be edited.
+pub const EDIT_LIMIT: u64 = 256u64 * 1024u64 * 1024u64
 
 /// Maps `path` read-only and builds the line index. A missing or unreadable file yields an
 /// empty document instead of failing the app.
@@ -87,7 +121,7 @@ pub fn Doc.hit_line(d: Doc, r: u64) -> u64 {
 /// Sweeps the whole mapping once, recording every line start. `mask64` tests 64 bytes per
 /// step; a 400 MB file indexes in ~0.1 s. Each recorded start is one past a `'\n'`.
 fn Doc.index(mut d: Doc) -> () {
-    let raw: [u8] = d.map.view_of()
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
     let n = raw.len
     d.size = n
     if n == 0u64 { return () }
@@ -114,7 +148,7 @@ fn Doc.index(mut d: Doc) -> () {
 fn Doc.line_bounds(d: Doc, r: u64) -> (u64, u64) {
     if r >= d.starts.len() { return (0u64, 0u64) }
     let lo = d.starts[r]
-    let raw: [u8] = d.map.view_of()
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
     // Interior lines end at the byte before the next line's start; the last line ends at the
     // end of the file, minus its own terminator when the file does end in a newline.
     let hi = if r + 1u64 < d.starts.len() {
@@ -133,7 +167,7 @@ fn Doc.line_bounds(d: Doc, r: u64) -> (u64, u64) {
 pub fn Doc.line_text(d: Doc, r: u64, max_bytes: u64) -> str {
     let (lo, hi) = d.line_bounds(r)
     if hi <= lo { return "" }
-    let raw: [u8] = d.map.view_of()
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
     let e = if hi - lo > max_bytes { lo + max_bytes } else { hi }
     let sl = raw[lo..e]
     let safe = std.bytes.utf8_safe_prefix_len(sl, sl.len)
@@ -156,7 +190,7 @@ pub fn Doc.start_search(mut d: Doc, move q: str, starts_search: bool) -> bool {
 /// remain, so the caller can schedule another tick without blocking the frame.
 pub fn Doc.search_step(mut d: Doc) -> bool {
     if !d.scanning { return false }
-    let raw: [u8] = d.map.view_of()
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
     let n = d.size
     let qb: [u8] = d.query
     let m = qb.len()
@@ -221,12 +255,6 @@ pub fn Doc.is_hit_line(d: Doc, r: u64) -> bool {
     }
 }
 
-/// The selected line range as an inclusive `(lo, hi)`, or `(u64.MAX, 0)` when nothing is
-/// selected. A selection whose ends are equal is a single line; either order is accepted.
-pub fn Doc.selection(d: Doc) -> (u64, u64) {
-    if d.cur_line == std.u64.MAX || d.sel_to == std.u64.MAX { return (std.u64.MAX, 0u64) }
-    if d.cur_line <= d.sel_to { (d.cur_line, d.sel_to) } else { (d.sel_to, d.cur_line) }
-}
 
 /// Clamps `scroll` into `[0, total - view]` where `total` is `rows * row_h`.
 pub fn clamp_scroll(scroll: f32, rows: u64, row_h: f32, view: f32) -> f32 {
@@ -306,4 +334,489 @@ pub fn col_of(s: str, off: u64) -> u64 {
         i = i + 1u64
     }
     cols
+}
+
+// ---------------------------------------------------------------- bytes, selection, editing
+
+/// Byte length of the document.
+pub fn Doc.byte_len(d: Doc) -> u64 { d.size }
+
+/// The document's whole text, lossily decoded. Only used when the buffer is edited, so a
+/// 400 MB log is never copied just to be viewed.
+fn Doc.text_of(d: Doc) -> str {
+    std.text.from_utf8_lossy(if d.editing { d.edit.view_of() } else { d.map.view_of() })
+}
+
+/// The byte range `[lo, hi)` the selection covers, in either order, or `(u64.MAX, 0)` when
+/// nothing is selected. Byte offsets are into the whole document, so a selection can start and
+/// end anywhere inside a line.
+pub fn Doc.selection(d: Doc) -> (u64, u64) {
+    if d.anchor == std.u64.MAX || d.caret == std.u64.MAX { return (std.u64.MAX, 0u64) }
+    if d.anchor <= d.caret { (d.anchor, d.caret) } else { (d.caret, d.anchor) }
+}
+
+/// True when a non-empty byte range is selected.
+pub fn Doc.has_selection(d: Doc) -> bool {
+    d.anchor != std.u64.MAX && d.caret != std.u64.MAX && d.anchor != d.caret
+}
+
+/// The selected bytes as text; empty when nothing is selected.
+pub fn Doc.selected_text(d: Doc) -> str {
+    let (lo, hi) = Doc.selection(d)
+    if lo == std.u64.MAX || hi <= lo { return "" }
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let end = if hi > raw.len { raw.len } else { hi }
+    if end <= lo { return "" }
+    std.text.from_utf8_lossy(raw[lo..end])
+}
+
+/// Places a selection on the byte range `[lo, hi)`; either order is accepted, out-of-range
+/// offsets are clamped to the document.
+pub fn Doc.select_bytes(mut d: Doc, lo: u64, hi: u64) {
+    let n = d.size
+    let a = if lo > n { n } else { lo }
+    let b = if hi > n { n } else { hi }
+    d.anchor = a
+    d.caret = b
+}
+
+/// Selects the whole document, leaving the caret at the end.
+pub fn Doc.select_all(mut d: Doc) {
+    d.anchor = 0u64
+    d.caret = d.size
+}
+
+/// Drops the selection, leaving the caret where it was.
+pub fn Doc.clear_selection(mut d: Doc) {
+    if d.caret != std.u64.MAX { d.anchor = d.caret } else { d.anchor = std.u64.MAX }
+}
+
+/// Line index whose start is at or before byte offset `off`.
+pub fn Doc.line_at(d: Doc, off: u64) -> u64 {
+    let n = d.starts.len()
+    if n == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    let at = off
+    loop {
+        if lo + 1u64 >= hi { break () }
+        let mid = lo + (hi - lo) / 2u64
+        if d.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Byte offset of the character cell `col` on line `r`, clamped to the line's text. A cell in
+/// the middle of a wide scalar lands on that scalar's first byte.
+pub fn Doc.offset_at(d: Doc, r: u64, col: u64) -> u64 {
+    let (lo, hi) = d.line_bounds(r)
+    if hi <= lo { return lo }
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let text = std.text.from_utf8_lossy(raw[lo..hi])
+    let sb: [u8] = text
+    let n = sb.len()
+    let cols: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = sb[i]
+        if (b & 0xC0u8) != 0x80u8 {
+            let w = scalar_cols(std.text.scalar_at(text, i))
+            if cols + w > col { return lo + i }
+            cols = cols + w
+        }
+        i = i + 1u64
+    }
+    hi
+}
+
+/// Byte offset of `off` measured back to the line it sits on and its display column.
+pub fn Doc.line_col_of(d: Doc, off: u64) -> (u64, u64) {
+    let r = Doc.line_at(d, off)
+    let (lo, hi) = d.line_bounds(r)
+    if hi <= lo { return (r, 0u64) }
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let at = if off > hi { hi } else if off < lo { lo } else { off }
+    let line = std.text.from_utf8_lossy(raw[lo..hi])
+    (r, col_of(line, at - lo))
+}
+
+/// Byte range of line `r` including its terminator, as `(lo, hi)`.
+fn Doc.line_span(d: Doc, r: u64) -> (u64, u64) {
+    if r >= d.starts.len() { return (d.size, d.size) }
+    let lo = d.starts[r]
+    let hi = if r + 1u64 < d.starts.len() { d.starts[r + 1u64] } else { d.size }
+    (lo, hi)
+}
+
+/// Byte offset of the start of the next character from `off`, which is the end of the document
+/// when there is none.
+pub fn Doc.next_char(d: Doc, off: u64) -> u64 {
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let n = raw.len
+    if off >= n { return n }
+    let mut_off = off + 1u64
+    while mut_off < n && (raw[mut_off] & 0xC0u8) == 0x80u8 { mut_off = mut_off + 1u64 }
+    mut_off
+}
+
+/// Byte offset of the start of the character before `off`, or `0`.
+pub fn Doc.prev_char(d: Doc, off: u64) -> u64 {
+    if off == 0u64 { return 0u64 }
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let n = raw.len
+    let start = if off > n { n } else { off }
+    if start == 0u64 { return 0u64 }
+    let mut_off = start - 1u64
+    while mut_off > 0u64 && (raw[mut_off] & 0xC0u8) == 0x80u8 { mut_off = mut_off - 1u64 }
+    mut_off
+}
+
+/// Selects the whole text of line `r` (without its terminator). With `extend` the existing
+/// anchor stays, so a Shift+triple-click grows from where the user already was.
+pub fn Doc.select_line(mut d: Doc, r: u64, extend: bool) {
+    let (lo, hi) = d.line_bounds(r)
+    if extend {
+        if d.anchor == std.u64.MAX { d.anchor = if d.caret == std.u64.MAX { lo } else { d.caret } }
+    } else {
+        d.anchor = lo
+    }
+    d.caret = hi
+}
+
+/// Puts the caret at `off`; without `shift` the anchor follows, with it the anchor stays (a
+/// first Shift+arrow anchors at the old caret so the selection grows from where it was).
+fn Doc.set_caret(mut d: Doc, off: u64, shift: bool) {
+    let n = d.size
+    let at = if off > n { n } else { off }
+    if shift {
+        if d.anchor == std.u64.MAX { d.anchor = if d.caret == std.u64.MAX { at } else { d.caret } }
+    } else {
+        d.anchor = at
+    }
+    d.caret = at
+}
+
+/// Which way a caret move goes, so the caret functions take one flag instead of two bare bools.
+@derive(Copy) pub enum Way {
+    Back
+    Fwd
+}
+
+/// Moves the caret by one character, or collapses a selection to its edge.
+pub fn Doc.caret_horizontal(mut d: Doc, way: Way, shift: bool) {
+    let at = if d.caret == std.u64.MAX { d.size } else { d.caret }
+    if Doc.has_selection(d) && !shift {
+        let (lo, hi) = Doc.selection(d)
+        Doc.set_caret(mut d, if way is .Fwd { hi } else { lo }, false)
+        return ()
+    }
+    let to = if way is .Fwd { Doc.next_char(d, at) } else { Doc.prev_char(d, at) }
+    Doc.set_caret(mut d, to, shift)
+}
+
+/// Moves the caret one line up or down, keeping its display column where the target line allows.
+pub fn Doc.caret_vertical(mut d: Doc, way: Way, shift: bool) {
+    let rows = d.starts.len()
+    if rows == 0u64 { return () }
+    let at = if d.caret == std.u64.MAX { 0u64 } else { d.caret }
+    let (r, col) = Doc.line_col_of(d, at)
+    let target = if way is .Fwd {
+        if r + 1u64 >= rows { return () } else { r + 1u64 }
+    } else {
+        if r == 0u64 { return () } else { r - 1u64 }
+    }
+    Doc.set_caret(mut d, Doc.offset_at(d, target, col), shift)
+}
+
+/// Home / End on the caret's line.
+pub fn Doc.caret_line_edge(mut d: Doc, way: Way, shift: bool) {
+    let at = if d.caret == std.u64.MAX { 0u64 } else { d.caret }
+    let (r, _) = Doc.line_col_of(d, at)
+    let (lo, hi) = d.line_bounds(r)
+    Doc.set_caret(mut d, if way is .Fwd { hi } else { lo }, shift)
+}
+
+/// The two ends of the document.
+pub fn Doc.caret_doc_edge(mut d: Doc, way: Way, shift: bool) {
+    Doc.set_caret(mut d, if way is .Fwd { d.size } else { 0u64 }, shift)
+}
+
+/// Moves the caret `rows` lines (a page) keeping its display column.
+pub fn Doc.caret_page(mut d: Doc, way: Way, rows: u64, shift: bool) {
+    let total = d.starts.len()
+    if total == 0u64 { return () }
+    let at = if d.caret == std.u64.MAX { 0u64 } else { d.caret }
+    let (r, col) = Doc.line_col_of(d, at)
+    let target = if way is .Fwd {
+        let t = r + rows
+        if t >= total { total - 1u64 } else { t }
+    } else if r <= rows { 0u64 } else { r - rows }
+    Doc.set_caret(mut d, Doc.offset_at(d, target, col), shift)
+}
+
+/// Display columns `[c0, c1)` of line `r` that the byte selection covers, plus whether the
+/// selection runs on past this line's text (so the band reaches the window's right edge).
+/// `(false, 0, 0, false)` when the selection is elsewhere.
+pub fn Doc.sel_cols(d: Doc, r: u64) -> (bool, u64, u64, bool) {
+    let (a, b) = Doc.selection(d)
+    if a == std.u64.MAX || b <= a { return (false, 0u64, 0u64, false) }
+    let (span_lo, span_hi) = Doc.line_span(d, r)
+    if b <= span_lo || a >= span_hi { return (false, 0u64, 0u64, false) }
+    let (lo, hi) = d.line_bounds(r)
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let line = if hi > lo { std.text.from_utf8_lossy(raw[lo..hi]) } else { "" }
+    let s = if a <= lo { lo } else { a }
+    let e = if b >= hi { hi } else { b }
+    let c0 = if s <= lo { 0u64 } else { col_of(line, s - lo) }
+    let c1 = if e <= lo { 0u64 } else { col_of(line, e - lo) }
+    (true, c0, c1, b > hi)
+}
+
+/// Whether `b` belongs to a word: ASCII letters, digits, `_`, and any non-ASCII byte.
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 || b >= 128u8
+}
+
+/// Byte range of the word around `off`, used by a double click. Falls back to the whole run of
+/// non-space bytes when the pointer sits between words.
+pub fn Doc.word_at(d: Doc, off: u64) -> (u64, u64) {
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let n = raw.len
+    if n == 0u64 { return (0u64, 0u64) }
+    let at = if off > n { n } else { off }
+    let probe = if at == n {
+        if n == 0u64 { return (0u64, 0u64) } else { n - 1u64 }
+    } else { at }
+    let word = is_word_byte(raw[probe])
+    let lo: u64 = 0u64
+    let mut_lo = probe
+    while mut_lo > 0u64 {
+        let c = raw[mut_lo - 1u64]
+        let keep = if word { is_word_byte(c) } else { c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 }
+        if !keep { break () }
+        mut_lo = mut_lo - 1u64
+    }
+    let mut_hi = if word { probe + 1u64 } else { probe }
+    while mut_hi < n {
+        let c = raw[mut_hi]
+        let keep = if word { is_word_byte(c) } else { c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 }
+        if !keep { break () }
+        mut_hi = mut_hi + 1u64
+    }
+    let _ = lo
+    (mut_lo, mut_hi)
+}
+
+/// Caret position as `(line, display column)` for painting the caret.
+pub fn Doc.caret_pos(d: Doc) -> (u64, u64) {
+    if d.caret == std.u64.MAX { return (0u64, 0u64) }
+    Doc.line_col_of(d, d.caret)
+}
+
+/// Rebuilds the line index from the current bytes. Only used after an edit, so the cost is paid
+/// by the edit rather than by opening a file.
+fn Doc.reindex(mut d: Doc) {
+    d.starts.clear()
+    d.hits.clear()
+    d.scanning = false
+    Doc.index(mut d)
+}
+
+/// Moves the document into an owned buffer on the first edit. A document larger than
+/// `EDIT_LIMIT` stays read-only, so opening a multi-GB log never copies it.
+fn Doc.begin_edit(mut d: Doc) -> bool {
+    if d.editing { return true }
+    if d.size > EDIT_LIMIT { return false }
+    let raw: [u8] = d.map.view_of()
+    d.edit.reserve(raw.len)
+    d.edit.push_bytes(raw)
+    d.editing = true
+    true
+}
+
+/// Replaces `[lo, hi)` with `text` and returns the range the new text covers, or `(u64.MAX, 0)`
+/// when the document is too large to edit. `undo` gets one record per splice.
+fn Doc.splice(mut d: Doc, lo: u64, hi: u64, move text: str) -> (u64, u64) {
+    let n = d.size
+    let a = if lo > n { n } else { lo }
+    let b = if hi > n { n } else { hi }
+    let (s, e) = if a <= b { (a, b) } else { (b, a) }
+    let before_anchor = d.anchor
+    let before_caret = d.caret
+    if !Doc.begin_edit(mut d) { return (std.u64.MAX, 0u64) }
+    let removed: Vec<u8> = Vec.with_capacity<u8>(e - s)
+    let mut_r = s
+    while mut_r < e {
+        removed.push(d.edit.byte(mut_r))
+        mut_r = mut_r + 1u64
+    }
+    let ins_len = text.len
+    // Grow or shrink the buffer around the splice, then shift the tail into place.
+    let old_len = d.edit.len()
+    let new_len = old_len - (e - s) + ins_len
+    // Grow first when the splice adds bytes, so the tail still sits inside the filled range;
+    // when it removes bytes the shift runs before the truncate for the same reason.
+    if new_len > old_len { d.edit.resize(new_len, 0u8) }
+    let tail = old_len - e
+    if tail > 0u64 { d.edit.copy_within(s + ins_len, e, tail) }
+    if new_len < old_len { d.edit.truncate(new_len) }
+    let mut_k2: u64 = 0u64
+    while mut_k2 < ins_len {
+        d.edit.set(s + mut_k2, text.byte(mut_k2))
+        mut_k2 = mut_k2 + 1u64
+    }
+    let added: Vec<u8> = Vec.with_capacity<u8>(ins_len)
+    let mut_k3: u64 = 0u64
+    while mut_k3 < ins_len {
+        added.push(text.byte(mut_k3))
+        mut_k3 = mut_k3 + 1u64
+    }
+    d.size = new_len
+    d.dirty = true
+    d.undo.push(EditRec {
+        at: s, removed: move removed, added: move added, anchor: before_anchor, caret: before_caret,
+        anchor2: s, caret2: s + ins_len,
+    })
+    d.redo.clear()
+    Doc.reindex(mut d)
+    (s, s + ins_len)
+}
+
+/// Replaces the selection (or a zero-width range at the caret) with `text`. The caret ends up
+/// after the inserted text. Returns true when the edit happened.
+pub fn Doc.insert_text(mut d: Doc, move text: str) -> bool {
+    let (lo, hi) = Doc.selection(d)
+    let at = if d.caret == std.u64.MAX { d.size } else { d.caret }
+    let s = if lo == std.u64.MAX { at } else { lo }
+    let e = if lo == std.u64.MAX { at } else { hi }
+    let (a, b) = Doc.splice(mut d, s, e, move text)
+    if a == std.u64.MAX { return false }
+    d.anchor = b
+    d.caret = b
+    true
+}
+
+/// Removes the selected bytes, or the character before the caret when nothing is selected.
+pub fn Doc.delete_back(mut d: Doc) -> bool {
+    if Doc.has_selection(d) {
+        let (lo, hi) = Doc.selection(d)
+        let (a, _) = Doc.splice(mut d, lo, hi, "")
+        if a == std.u64.MAX { return false }
+        d.anchor = a
+        d.caret = a
+        return true
+    }
+    let at = if d.caret == std.u64.MAX { d.size } else { d.caret }
+    let from = Doc.prev_char(d, at)
+    if from >= at { return false }
+    let (a, _) = Doc.splice(mut d, from, at, "")
+    if a == std.u64.MAX { return false }
+    d.anchor = a
+    d.caret = a
+    true
+}
+
+/// Removes the selected bytes, or the character after the caret when nothing is selected.
+pub fn Doc.delete_fwd(mut d: Doc) -> bool {
+    if Doc.has_selection(d) {
+        let (lo, hi) = Doc.selection(d)
+        let (a, _) = Doc.splice(mut d, lo, hi, "")
+        if a == std.u64.MAX { return false }
+        d.anchor = a
+        d.caret = a
+        return true
+    }
+    let at = if d.caret == std.u64.MAX { d.size } else { d.caret }
+    let to = Doc.next_char(d, at)
+    if to <= at { return false }
+    let (a, _) = Doc.splice(mut d, at, to, "")
+    if a == std.u64.MAX { return false }
+    d.anchor = a
+    d.caret = a
+    true
+}
+
+/// Re-applies one record's splice (used by both Undo and Redo).
+fn Doc.replay(mut d: Doc, from: Vec<u8>, to: Vec<u8>, at: u64) {
+    let s = at
+    let e = at + from.len()
+    if !Doc.begin_edit(mut d) { return }
+    let old_len = d.edit.len()
+    let new_len = old_len - (e - s) + to.len()
+    if new_len > old_len { d.edit.resize(new_len, 0u8) }
+    let tail = old_len - e
+    if tail > 0u64 { d.edit.copy_within(s + to.len(), e, tail) }
+    if new_len < old_len { d.edit.truncate(new_len) }
+    let mut_k2: u64 = 0u64
+    while mut_k2 < to.len() {
+        d.edit.set(s + mut_k2, to[mut_k2])
+        mut_k2 = mut_k2 + 1u64
+    }
+    d.size = new_len
+    d.dirty = true
+    Doc.reindex(mut d)
+}
+
+pub fn Doc.can_undo(d: Doc) -> bool { d.undo.len() > 0u64 }
+
+pub fn Doc.can_redo(d: Doc) -> bool { d.redo.len() > 0u64 }
+
+/// Undoes the last edit. Returns true when something was undone.
+pub fn Doc.undo(mut d: Doc) -> bool {
+    let n = d.undo.len()
+    if n == 0u64 { return false }
+    let rec = d.undo[n - 1u64].clone()
+    d.undo.truncate(n - 1u64)
+    Doc.replay(mut d, rec.added, rec.removed, rec.at)
+    d.anchor = rec.anchor
+    d.caret = rec.caret
+    d.redo.push(rec)
+    true
+}
+
+/// Redoes the last undone edit. Returns true when something was redone.
+pub fn Doc.redo_edit(mut d: Doc) -> bool {
+    let n = d.redo.len()
+    if n == 0u64 { return false }
+    let rec = d.redo[n - 1u64].clone()
+    d.redo.truncate(n - 1u64)
+    Doc.replay(mut d, rec.removed, rec.added, rec.at)
+    d.anchor = rec.anchor2
+    d.caret = rec.caret2
+    d.undo.push(rec)
+    true
+}
+
+/// Writes the buffer to `path`, replacing the file. The write goes to a temporary next to the
+/// target and is renamed into place, so a failure never leaves a half-written file.
+pub fn Doc.write_to(d: Doc, path: str) -> bool needs { std.os.Libc } {
+    if path.len() == 0u64 { return false }
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let tmp = std.text.Builder.new()
+    tmp.push_str(path)
+    tmp.push_str(".blood-tmp")
+    let tmp_path = tmp.finish()
+    let fd = try { std.os.open(tmp_path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32)? } catch {
+        std.os.Errno { .. } => return false
+    }
+    if (try { std.os.write_all(fd, raw)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }) == 0u64 {
+        std.os.close_quiet(move fd)
+        let _ = try { std.os.unlink(tmp_path)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+        return false
+    }
+    std.os.close_quiet(move fd)
+    let ok = try { std.os.rename(tmp_path, path)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+    if ok == 0u64 {
+        let _ = try { std.os.unlink(tmp_path)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+        return false
+    }
+    true
+}
+
+/// Clears the dirty flag and the undo history, after a successful save.
+pub fn Doc.mark_saved(mut d: Doc) {
+    d.dirty = false
+    d.undo.clear()
+    d.redo.clear()
 }

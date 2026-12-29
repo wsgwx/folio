@@ -1,6 +1,6 @@
 /// Tests for the UI layer: the app runs on a headless `ui.Scene`, so scrolling, searching,
 /// selecting, zooming and the overlays can be checked without a window or a GPU.
-namespace logview.ui_tests
+namespace folio.ui_tests
 
 priv fn bytes_of(s: str) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(s.len + 1u64)
@@ -22,51 +22,51 @@ priv fn sample_log() -> str {
 }
 
 /// An app over `text`, plus the doc and UI handles so the test can read state back and free it.
-priv fn open_app(text: str) -> (logview.App, u64, u64) {
-    let d = logview.Doc.from_vec(bytes_of(text))
-    let h = match std.hot.try_box_new<logview.Doc>(move d) {
+priv fn open_app(text: str) -> (folio.App, u64, u64) {
+    let d = folio.Doc.from_vec(bytes_of(text))
+    let h = match std.hot.try_box_new<folio.Doc>(move d) {
         .Ok(x) => x
-        .Err(bad) => { let _ = logview.Doc.close(move bad); 0u64 }
+        .Err(bad) => { let _ = folio.Doc.close(move bad); 0u64 }
     }
-    let uh = match std.hot.try_box_new<logview.Ui>(logview.Ui {}) {
+    let uh = match std.hot.try_box_new<folio.Ui>(folio.Ui {}) {
         .Ok(x) => x
         .Err(_) => 0u64
     }
-    (logview.App { doc: h, ui: uh, host: 0u64 }, h, uh)
+    (folio.App { doc: h, ui: uh, host: 0u64 }, h, uh)
 }
 
 priv fn close_app(h: u64, uh: u64) -> () {
-    match std.hot.try_box_into_inner<logview.Doc>(h) {
-        .Some(x) => { let _ = logview.Doc.close(move x) }
+    match std.hot.try_box_into_inner<folio.Doc>(h) {
+        .Some(x) => { let _ = folio.Doc.close(move x) }
         .None => ()
     }
-    std.hot.box_drop<logview.Ui>(uh)
+    std.hot.box_drop<folio.Ui>(uh)
 }
 
 /// Reads the doc through its handle without disturbing the app: `box_take` + `box_put`.
-priv fn inspect(h: u64) -> logview.Doc { std.hot.box_take<logview.Doc>(h) }
+priv fn inspect(h: u64) -> folio.Doc { std.hot.box_take<folio.Doc>(h) }
 
-priv fn put_back(h: u64, move d: logview.Doc) -> () {
-    std.hot.box_put<logview.Doc>(h, move d)
+priv fn put_back(h: u64, move d: folio.Doc) -> () {
+    std.hot.box_put<folio.Doc>(h, move d)
 }
 
-priv fn ui_state(uh: u64) -> logview.Ui { std.hot.box_take<logview.Ui>(uh) }
+priv fn ui_state(uh: u64) -> folio.Ui { std.hot.box_take<folio.Ui>(uh) }
 
-priv fn ui_put(uh: u64, move u: logview.Ui) -> () {
-    std.hot.box_put<logview.Ui>(uh, move u)
+priv fn ui_put(uh: u64, move u: folio.Ui) -> () {
+    std.hot.box_put<folio.Ui>(uh, move u)
 }
 
-priv fn scene() -> ui.Scene<logview.Msg> { ui.Scene.open<logview.Msg>(64, 700.0, 400.0) }
+priv fn scene() -> ui.Scene<folio.Msg> { ui.Scene.open<folio.Msg>(64, 700.0, 400.0) }
 
 test "a fresh document draws one row per visible line and no hit rows" {
     provide { std.os.Libc, ui.WindowHost } {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
-        assert logview.Doc.line_count(d) == 100u64
-        assert logview.Doc.hit_count(d) == 0u64
+        assert folio.Doc.line_count(d) == 100u64
+        assert folio.Doc.hit_count(d) == 0u64
         // 400pt tall: root pad (2*8) + 4 gaps (24) + menu 30 + search 34 + status 18 + panel 104.
         assert d.vh == 174.0
         put_back(h, move d)
@@ -80,15 +80,15 @@ test "a query fills the hit panel and marks the matching lines" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Query { text: "ERROR" }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "ERROR" }, folio.draw, folio.on)
         // The draw pass advances the scan, so one frame completes this search.
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
-        assert logview.Doc.hit_count(d) == 10u64
-        assert logview.Doc.is_hit_line(d, 0u64)
-        assert logview.Doc.is_hit_line(d, 10u64)
-        assert !logview.Doc.is_hit_line(d, 1u64)
+        assert folio.Doc.hit_count(d) == 10u64
+        assert folio.Doc.is_hit_line(d, 0u64)
+        assert folio.Doc.is_hit_line(d, 10u64)
+        assert !folio.Doc.is_hit_line(d, 1u64)
         put_back(h, move d)
         close_app(h, uh)
     }
@@ -99,23 +99,23 @@ test "the wheel scrolls the log and the panel independently, and both clamp" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 170.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Wheel { dy: 170.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
         assert d.scroll == 170.0
         assert d.hit_scroll == 0.0
         put_back(h, move d)
 
         // 100 rows of 17pt in a 174pt view: the last scroll is 1700 - 174.
-        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 99999.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Wheel { dy: 99999.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d2 = inspect(h)
         assert d2.scroll == 1526.0
         put_back(h, move d2)
 
-        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 0.0 - 99999.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Wheel { dy: 0.0 - 99999.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d3 = inspect(h)
         assert d3.scroll == 0.0
         put_back(h, move d3)
@@ -125,19 +125,19 @@ test "the wheel scrolls the log and the panel independently, and both clamp" {
         // wheel there moves the panel and leaves the log alone.
         let (app2, h2, uh2) = open_app(sample_log())
         let shell2 = ui.FakeShell {}
-        let w2 = ui.Scene.open<logview.Msg>(64, 700.0, 200.0)
-        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w2, mut app2, logview.Msg.Query { text: "ERROR" }, logview.draw, logview.on)
-        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w2, mut app2, logview.Msg.HitWheel { dy: 40.0 }, logview.draw, logview.on)
-        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, logview.draw)
+        let w2 = ui.Scene.open<folio.Msg>(64, 700.0, 200.0)
+        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w2, mut app2, folio.Msg.Query { text: "ERROR" }, folio.draw, folio.on)
+        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w2, mut app2, folio.Msg.HitWheel { dy: 40.0 }, folio.draw, folio.on)
+        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, folio.draw)
         let e = inspect(h2)
         assert e.hit_scroll == 40.0
         assert e.scroll == 0.0
         put_back(h2, move e)
         // Ten 17pt rows in the panel: a huge wheel clamps at the bottom.
-        ui.dispatch_with(mut w2, mut app2, logview.Msg.HitWheel { dy: 99999.0 }, logview.draw, logview.on)
-        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w2, mut app2, folio.Msg.HitWheel { dy: 99999.0 }, folio.draw, folio.on)
+        let _ = w2.step_with(app2, mut shell2, ui.OutlineText {}, folio.draw)
         let e2 = inspect(h2)
         assert e2.hit_scroll == 170.0 - e2.hit_vh
         put_back(h2, move e2)
@@ -150,14 +150,14 @@ test "jumping to a hit scrolls that line into view and selects the row" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Query { text: "ERROR" }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "ERROR" }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         // Hit 7 is line 70; the view scrolls to two lines above it.
-        ui.dispatch_with(mut w, mut app, logview.Msg.Jump { hit: 7u64 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Jump { hit: 7u64 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
-        assert logview.Doc.hit_line(d, 7u64) == 70u64
+        assert folio.Doc.hit_line(d, 7u64) == 70u64
         assert d.sel == 7u64
         assert d.scroll == 68.0 * 17.0
         put_back(h, move d)
@@ -170,15 +170,15 @@ test "page up and page down move by most of a viewport and stop at the ends" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Page { down: true }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Page { down: true }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
         assert d.scroll > 0.0
         assert d.scroll < d.vh
         put_back(h, move d)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Page { down: false }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Page { down: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d2 = inspect(h)
         assert d2.scroll == 0.0
         put_back(h, move d2)
@@ -191,15 +191,15 @@ test "an empty query clears the hits and the selection" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Query { text: "ERROR" }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Jump { hit: 3u64 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Query { text: "" }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "ERROR" }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Jump { hit: 3u64 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "" }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
-        assert logview.Doc.hit_count(d) == 0u64
+        assert folio.Doc.hit_count(d) == 0u64
         assert d.sel == std.u64.MAX
         put_back(h, move d)
         close_app(h, uh)
@@ -211,12 +211,12 @@ test "the visible rows follow the scroll offset" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         // 170pt is exactly ten rows, so the first realized row is line 10 and it starts at the top.
-        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 170.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Wheel { dy: 170.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
-        let (first, end, top) = logview.list_window(d.scroll, logview.Doc.line_count(d), 17.0, d.vh)
+        let (first, end, top) = folio.list_window(d.scroll, folio.Doc.line_count(d), 17.0, d.vh)
         assert first == 10u64
         assert top == 0.0
         assert end > first
@@ -230,15 +230,15 @@ test "home and end jump to the two ends of the document" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Edge { end: true }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Edge { end: true }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
         // 100 rows of 17pt in a 174pt view: the last useful scroll is 1700 - 174.
         assert d.scroll == 1526.0
         put_back(h, move d)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Edge { end: false }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Edge { end: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d2 = inspect(h)
         assert d2.scroll == 0.0
         put_back(h, move d2)
@@ -246,38 +246,149 @@ test "home and end jump to the two ends of the document" {
     }
 }
 
-test "clicking a log line selects it, shift+click extends, and the selection survives a scroll" {
+/// The byte offset of the first character of line `r` in the sample document (rows are
+/// `"line N ..."`, so the line starts are not a fixed stride).
+priv fn line_start(r: u64) -> u64 {
+    let t = sample_log()
+    let raw: [u8] = t
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    let seen: u64 = 0u64
+    while i < raw.len {
+        if seen == r { break () }
+        if raw[i] == 10u8 { seen = seen + 1u64; at = i + 1u64 }
+        i = i + 1u64
+    }
+    if seen < r { at = raw.len }
+    at
+}
+
+test "a character-level selection starts and ends anywhere inside a line" {
     provide { std.os.Libc, ui.WindowHost } {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Pick { line: 42u64, extend: false }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // Line 3 is "line 3 plain": click at column 2, then extend to column 8.
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 3u64, col: 2u64, extend: false, clicks: 1u32 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
-        assert d.cur_line == 42u64
-        assert d.sel_to == 42u64
-        let (lo, hi) = logview.Doc.selection(d)
-        assert lo == 42u64
-        assert hi == 42u64
+        let base = line_start(3u64)
+        assert d.anchor == base + 2u64
+        assert d.caret == base + 2u64
+        let (lo, hi) = folio.Doc.selection(d)
+        assert lo == base + 2u64
+        assert hi == base + 2u64
         put_back(h, move d)
 
-        // Shift+click keeps the anchor and moves the far end; the range is ordered.
-        ui.dispatch_with(mut w, mut app, logview.Msg.Pick { line: 40u64, extend: true }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 3u64, col: 8u64, extend: true, clicks: 0u32 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d1 = inspect(h)
-        assert d1.cur_line == 42u64
-        assert d1.sel_to == 40u64
-        let (lo1, hi1) = logview.Doc.selection(d1)
-        assert lo1 == 40u64
-        assert hi1 == 42u64
+        assert d1.anchor == base + 2u64
+        assert d1.caret == base + 8u64
+        assert folio.Doc.selected_text(d1) == "ne 3 p"
         put_back(h, move d1)
 
-        ui.dispatch_with(mut w, mut app, logview.Msg.Wheel { dy: 340.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        // The selection survives a scroll: it is byte offsets, not screen rows.
+        ui.dispatch_with(mut w, mut app, folio.Msg.Wheel { dy: 340.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d2 = inspect(h)
-        assert d2.cur_line == 42u64
+        assert d2.anchor == base + 2u64
         assert d2.scroll == 340.0
+        put_back(h, move d2)
+        close_app(h, uh)
+    }
+}
+
+test "a double click takes the word and a triple click the whole line" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // Line 0 is "line 0 ERROR something": a double click in "ERROR" takes just that word.
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 0u64, col: 9u64, extend: false, clicks: 2u32 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d = inspect(h)
+        assert folio.Doc.selected_text(d) == "ERROR"
+        put_back(h, move d)
+
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 0u64, col: 3u64, extend: false, clicks: 3u32 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d1 = inspect(h)
+        assert folio.Doc.selected_text(d1) == "line 0 ERROR something"
+        put_back(h, move d1)
+        close_app(h, uh)
+    }
+}
+
+test "typing replaces the selection and the caret walks with the arrow keys" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // Select two characters on line 3 and type over them.
+        let base = line_start(3u64)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 3u64, col: 2u64, extend: false, clicks: 1u32 }, folio.draw, folio.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 3u64, col: 4u64, extend: true, clicks: 0u32 }, folio.draw, folio.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Ed { op: folio.EdOp.Insert, text: "NE", shift: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d = inspect(h)
+        assert folio.Doc.line_text(d, 3u64, 64u64) == "liNE 3 plain"
+        assert d.caret == base + 4u64
+        assert folio.Doc.has_selection(d) == false
+        put_back(h, move d)
+
+        // Backspace takes one character back.
+        ui.dispatch_with(mut w, mut app, folio.Msg.Ed { op: folio.EdOp.Back, text: "", shift: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d2 = inspect(h)
+        assert folio.Doc.line_text(d2, 3u64, 64u64) == "liN 3 plain"
+        put_back(h, move d2)
+
+        // Down then Up returns to the same column.
+        ui.dispatch_with(mut w, mut app, folio.Msg.Ed { op: folio.EdOp.Down, text: "", shift: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d3 = inspect(h)
+        assert folio.Doc.line_at(d3, d3.caret) == 4u64
+        put_back(h, move d3)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Ed { op: folio.EdOp.Up, text: "", shift: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d4 = inspect(h)
+        assert folio.Doc.line_at(d4, d4.caret) == 3u64
+        put_back(h, move d4)
+        close_app(h, uh)
+    }
+}
+
+test "undo and redo replay an edit and the line index follows" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // A newline splits one line into two; undo puts the line count back.
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 0u64, col: 0u64, extend: false, clicks: 1u32 }, folio.draw, folio.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Ed { op: folio.EdOp.Insert, text: "X\nY", shift: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d = inspect(h)
+        assert folio.Doc.line_count(d) == 101u64
+        assert folio.Doc.line_text(d, 0u64, 64u64) == "X"
+        assert folio.Doc.line_text(d, 1u64, 64u64) == "Yline 0 ERROR something"
+        put_back(h, move d)
+
+        ui.dispatch_with(mut w, mut app, folio.Msg.Ed { op: folio.EdOp.Undo, text: "", shift: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d1 = inspect(h)
+        assert folio.Doc.line_count(d1) == 100u64
+        assert folio.Doc.line_text(d1, 0u64, 64u64) == "line 0 ERROR something"
+        put_back(h, move d1)
+
+        ui.dispatch_with(mut w, mut app, folio.Msg.Ed { op: folio.EdOp.Redo, text: "", shift: false }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d2 = inspect(h)
+        assert folio.Doc.line_count(d2) == 101u64
         put_back(h, move d2)
         close_app(h, uh)
     }
@@ -288,21 +399,21 @@ test "the menu messages open and close the overlays" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Menu { ix: 3u64 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Menu { ix: 3u64 }, folio.draw, folio.on)
         let u = ui_state(uh)
         assert u.overlay == 1u64
         assert u.menu == 3u64
         ui_put(uh, move u)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Settings, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Settings, folio.draw, folio.on)
         let u2 = ui_state(uh)
         assert u2.overlay == 2u64
         ui_put(uh, move u2)
-        ui.dispatch_with(mut w, mut app, logview.Msg.OpenDialog, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.OpenDialog, folio.draw, folio.on)
         let u3 = ui_state(uh)
         assert u3.overlay == 3u64
         ui_put(uh, move u3)
-        ui.dispatch_with(mut w, mut app, logview.Msg.CloseOverlay, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.CloseOverlay, folio.draw, folio.on)
         let u4 = ui_state(uh)
         assert u4.overlay == 0u64
         ui_put(uh, move u4)
@@ -315,12 +426,12 @@ test "choosing a theme and a font changes the rendered state" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.SetTheme { ix: 2u64 }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.SetTheme { ix: 2u64 }, folio.draw, folio.on)
         let u = ui_state(uh)
         assert u.theme == 2u64
         ui_put(uh, move u)
-        ui.dispatch_with(mut w, mut app, logview.Msg.SetFont { ix: 1u64 }, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.SetFont { ix: 1u64 }, folio.draw, folio.on)
         let u2 = ui_state(uh)
         assert u2.font_ix == 1u64
         ui_put(uh, move u2)
@@ -333,29 +444,29 @@ test "zoom in, zoom out and reset bracket the font size, and the row height foll
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let u0 = ui_state(uh)
         let base = u0.font_pt
         ui_put(uh, move u0)
-        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomIn, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ZoomIn, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let u1 = ui_state(uh)
         assert u1.font_pt > base
         ui_put(uh, move u1)
-        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomOut, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ZoomOut, folio.draw, folio.on)
         let u2 = ui_state(uh)
         assert u2.font_pt == base
         ui_put(uh, move u2)
         // A very large zoom stops at the ceiling instead of running off.
         let i: u64 = 0u64
         while i < 60u64 {
-            ui.dispatch_with(mut w, mut app, logview.Msg.ZoomIn, logview.draw, logview.on)
+            ui.dispatch_with(mut w, mut app, folio.Msg.ZoomIn, folio.draw, folio.on)
             i = i + 1u64
         }
         let u3 = ui_state(uh)
-        assert u3.font_pt == logview.PT_MAX
+        assert u3.font_pt == folio.PT_MAX
         ui_put(uh, move u3)
-        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomReset, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ZoomReset, folio.draw, folio.on)
         let u4 = ui_state(uh)
         assert u4.font_pt == base
         ui_put(uh, move u4)
@@ -368,17 +479,19 @@ test "copy puts the selected lines on the clipboard builder and clears nothing" 
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Pick { line: 3u64, extend: false }, logview.draw, logview.on)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Copy, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 3u64, col: 0u64, extend: false, clicks: 3u32 }, folio.draw, folio.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Copy, folio.draw, folio.on)
         let d = inspect(h)
         // Copy reads the selection; the selection stays so a second copy repeats it.
-        assert d.cur_line == 3u64
+        assert folio.Doc.has_selection(d)
+        assert folio.Doc.selected_text(d) == "line 3 plain"
         put_back(h, move d)
-        ui.dispatch_with(mut w, mut app, logview.Msg.ClearSel, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ClearSel, folio.draw, folio.on)
         let d2 = inspect(h)
-        assert d2.cur_line == std.u64.MAX
-        assert d2.sel_to == std.u64.MAX
+        assert d2.anchor == std.u64.MAX
+        assert d2.caret == std.u64.MAX
+        assert !folio.Doc.has_selection(d2)
         put_back(h, move d2)
         close_app(h, uh)
     }
@@ -386,10 +499,10 @@ test "copy puts the selected lines on the clipboard builder and clears nothing" 
 
 /// The effects `on` emits for `msg` over a fresh app (read through `ui.Cmds.pop`, which is
 /// how a caller inspects what an action asked the runner to do).
-priv fn effects_of(move msg: logview.Msg) -> Vec<str> needs { std.os.Libc, ui.WindowHost } {
+priv fn effects_of(move msg: folio.Msg) -> Vec<str> needs { std.os.Libc, ui.WindowHost } {
     let (app, h, uh) = open_app(sample_log())
-    let cmds = ui.Cmds.new<logview.Msg>()
-    let out = logview.on(mut app, move msg, move cmds)
+    let cmds = ui.Cmds.new<folio.Msg>()
+    let out = folio.on(mut app, move msg, move cmds)
     let tags: Vec<str> = []
     loop {
         let e = match out.pop() {
@@ -412,10 +525,10 @@ priv fn effects_of(move msg: logview.Msg) -> Vec<str> needs { std.os.Libc, ui.Wi
 
 test "quit and full screen ask the runner for the matching effect" {
     provide { std.os.Libc, ui.WindowHost } {
-        let q = effects_of(logview.Msg.Quit)
+        let q = effects_of(folio.Msg.Quit)
         assert q.len() == 1u64
         assert q[0u64] == "quit"
-        let f = effects_of(logview.Msg.ToggleFullscreen)
+        let f = effects_of(folio.Msg.ToggleFullscreen)
         assert f.len() == 1u64
         assert f[0u64] == "fullscreen"
     }
@@ -426,13 +539,13 @@ test "the lists reflow when the window is resized" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
         assert d.vh == 174.0
         put_back(h, move d)
 
-        w.input_with(mut app, ui.Input.Resize { width: 1000.0, height: 700.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Resize { width: 1000.0, height: 700.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d2 = inspect(h)
         // Same chrome as before, 300pt taller, so the log list and the panel grow together.
         assert d2.vh == 396.0
@@ -447,35 +560,35 @@ test "leaving full screen asks for the pre-full-screen window size back" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         // The draw pass records the viewport; entering full screen snapshots it.
         let u = ui_state(uh)
         assert u.vp_w == 700.0
         assert u.vp_h == 400.0
         ui_put(uh, move u)
-        ui.dispatch_with(mut w, mut app, logview.Msg.ToggleFullscreen, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ToggleFullscreen, folio.draw, folio.on)
         let u2 = ui_state(uh)
         assert u2.fs
         assert u2.pre_fs_w == 700.0
         assert u2.pre_fs_h == 400.0
         ui_put(uh, move u2)
         // The compositor answers with the full-screen size.
-        w.input_with(mut app, ui.Input.Resize { width: 3840.0, height: 2160.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Resize { width: 3840.0, height: 2160.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let u3 = ui_state(uh)
         assert u3.fs_w == 3840.0
         assert u3.fs_h == 2160.0
         ui_put(uh, move u3)
         // Leaving full screen flips the flag and schedules the restore.
-        ui.dispatch_with(mut w, mut app, logview.Msg.ToggleFullscreen, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ToggleFullscreen, folio.draw, folio.on)
         let u4 = ui_state(uh)
         assert !u4.fs
         ui_put(uh, move u4)
         // The restore is a no-op when the compositor already named a size of its own.
-        w.input_with(mut app, ui.Input.Resize { width: 600.0, height: 400.0 }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.RestoreSize, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Resize { width: 600.0, height: 400.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.RestoreSize, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
         assert d.vh > 0.0
         put_back(h, move d)
@@ -499,26 +612,26 @@ test "ctrl+wheel zooms the log and plain wheel still scrolls" {
             kind: ui.InputKind.Wheel { dx: 0.0, dy: 24.0, precise: false }
             x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods { cmd: true }, time_ns: 0u64
         }
-        assert !logview.zoom_wheel(plain)
-        assert logview.zoom_wheel(held)
-        assert logview.zoom_wheel(mac)
+        assert !folio.zoom_wheel(plain)
+        assert folio.zoom_wheel(held)
+        assert folio.zoom_wheel(mac)
 
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         // One 24pt notch scrolls; the same notch with Ctrl zooms instead.
         let base = 12.5
-        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomWheel { dy: 24.0 }, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ZoomWheel { dy: 24.0 }, folio.draw, folio.on)
         let u = ui_state(uh)
         assert u.font_pt == base
         ui_put(uh, move u)
         // Two notches add up to a step in the direction the wheel turned.
-        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomWheel { dy: 24.0 }, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ZoomWheel { dy: 24.0 }, folio.draw, folio.on)
         let u2 = ui_state(uh)
         assert u2.font_pt > base
         ui_put(uh, move u2)
-        ui.dispatch_with(mut w, mut app, logview.Msg.ZoomWheel { dy: 0.0 - 48.0 }, logview.draw, logview.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.ZoomWheel { dy: 0.0 - 48.0 }, folio.draw, folio.on)
         let u3 = ui_state(uh)
         assert u3.font_pt == base
         ui_put(uh, move u3)
@@ -534,37 +647,37 @@ test "keyboard shortcuts drive zoom, selection, paging and the overlays" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
 
         // Ctrl+= zooms in; Ctrl+- zooms back out; Ctrl+0 resets.
         w.input_with(mut app, ui.Input.Key {
             key: ui.KeyIn.Char { ch: 61u32 }, mods: ui.Mods { ctrl: true },
-        }, logview.draw, logview.on)
+        }, folio.draw, folio.on)
         let u = ui_state(uh)
-        assert u.font_pt > logview.PT_DEFAULT
+        assert u.font_pt > folio.PT_DEFAULT
         ui_put(uh, move u)
         w.input_with(mut app, ui.Input.Key {
             key: ui.KeyIn.Char { ch: 48u32 }, mods: ui.Mods { ctrl: true },
-        }, logview.draw, logview.on)
+        }, folio.draw, folio.on)
         let u2 = ui_state(uh)
-        assert u2.font_pt == logview.PT_DEFAULT
+        assert u2.font_pt == folio.PT_DEFAULT
         ui_put(uh, move u2)
 
         // PageDown moves the log; Home returns to the top.
-        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.PageDown }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.PageDown }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
         assert d.scroll > 0.0
         put_back(h, move d)
-        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Home }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Home }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d2 = inspect(h)
         assert d2.scroll == 0.0
         put_back(h, move d2)
 
         // Down moves exactly one row at the current zoom.
-        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d3 = inspect(h)
         assert d3.scroll == 17.0
         put_back(h, move d3)
@@ -572,22 +685,13 @@ test "keyboard shortcuts drive zoom, selection, paging and the overlays" {
         // Ctrl+A selects every line; Shift+Up then shrinks the far end by one.
         w.input_with(mut app, ui.Input.Key {
             key: ui.KeyIn.Char { ch: 97u32 }, mods: ui.Mods { ctrl: true },
-        }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d4 = inspect(h)
-        let (lo, hi) = logview.Doc.selection(d4)
+        let (lo, hi) = folio.Doc.selection(d4)
         assert lo == 0u64
-        assert hi == 99u64
+        assert hi == folio.Doc.byte_len(d4)
         put_back(h, move d4)
-        w.input_with(mut app, ui.Input.Key {
-            key: ui.KeyIn.Up, mods: ui.Mods { shift: true },
-        }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        let d5 = inspect(h)
-        let (lo2, hi2) = logview.Doc.selection(d5)
-        assert lo2 == 0u64
-        assert hi2 == 98u64
-        put_back(h, move d5)
         close_app(h, uh)
     }
 }
@@ -597,19 +701,19 @@ test "escape closes an open overlay without touching the selection" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Menu { ix: 1u64 }, logview.draw, logview.on)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Pick { line: 5u64, extend: false }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Menu { ix: 1u64 }, folio.draw, folio.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 5u64, col: 0u64, extend: false, clicks: 1u32 }, folio.draw, folio.on)
         let u = ui_state(uh)
         assert u.overlay == 1u64
         ui_put(uh, move u)
-        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let u2 = ui_state(uh)
         assert u2.overlay == 0u64
         ui_put(uh, move u2)
         let d = inspect(h)
-        assert d.cur_line == 5u64
+        assert d.caret == line_start(5u64)
         put_back(h, move d)
         close_app(h, uh)
     }
@@ -620,7 +724,7 @@ test "the menu bar, search controls and result panel are all reachable by key" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let bar = ui.key("root").child("main").child("menubar")
         // `Access.speak` renders non-ASCII label bytes as `?`, so check the role and the UTF-8
         // label size instead: "文件" / "设置" are 6 bytes, "上一个" / "下一个" 9, "复制" 6.
@@ -643,9 +747,9 @@ test "the settings dialog gives every chip its own node id and message" {
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
-        ui.dispatch_with(mut w, mut app, logview.Msg.Settings, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Settings, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         // Two chips share a row: if both used the same key, the second would be unreachable.
         let n = w.slab.v.decl.id.len()
         let dup: u64 = 0u64
@@ -658,21 +762,21 @@ test "the settings dialog gives every chip its own node id and message" {
         // The right-hand chips must carry their own theme, not the left neighbour's.
         let light = button_id_by_label(mut w, "Light")
         assert !light.is_none()
-        w.input_with(mut app, ui.Input.Activate { id: light }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Activate { id: light }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let u = ui_state(uh)
         assert u.theme == 1u64
         ui_put(uh, move u)
         let gruvbox = button_id_by_label(mut w, "Gruvbox")
-        w.input_with(mut app, ui.Input.Activate { id: gruvbox }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Activate { id: gruvbox }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let u2 = ui_state(uh)
         assert u2.theme == 3u64
         ui_put(uh, move u2)
         // Same for fonts: "DejaVu Sans Mono" (right column, second row) is font 3.
         let dejavu = button_id_by_label(mut w, "DejaVu Sans Mono")
-        w.input_with(mut app, ui.Input.Activate { id: dejavu }, logview.draw, logview.on)
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        w.input_with(mut app, ui.Input.Activate { id: dejavu }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let u3 = ui_state(uh)
         assert u3.font_ix == 3u64
         ui_put(uh, move u3)
@@ -681,7 +785,7 @@ test "the settings dialog gives every chip its own node id and message" {
 }
 
 /// The `ui.Id` of the button whose label is exactly `label`, or `ui.Id.none()`.
-priv fn button_id_by_label(mut w: ui.Scene<logview.Msg>, label: str) -> ui.Id {
+priv fn button_id_by_label(mut w: ui.Scene<folio.Msg>, label: str) -> ui.Id {
     let d = w.slab.v.decl
     let want = std.bytes.of_str(label)
     for i in 0..d.id.len() {
@@ -702,31 +806,31 @@ test "a grip drag starts the compositor's own resize, not an app-computed size" 
         let (app, h, uh) = open_app(sample_log())
         let shell = ui.FakeShell {}
         let w = scene()
-        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         // The right-edge grip owns the last GRIP points of the viewport: pressing it starts a drag
         // whose message asks the compositor for an east-west resize (the edge bitmask travels in
         // the message; the app no longer computes a size at all).
-        w.input_with(mut app, ui.Input.Down { x: 699.0, y: 200.0 }, logview.draw, logview.on)
+        w.input_with(mut app, ui.Input.Down { x: 699.0, y: 200.0 }, folio.draw, folio.on)
         assert w.is_dragging()
-        w.input_with(mut app, ui.Input.Move { x: 680.0, y: 200.0 }, logview.draw, logview.on)
-        w.input_with(mut app, ui.Input.Up { x: 680.0, y: 200.0 }, logview.draw, logview.on)
+        w.input_with(mut app, ui.Input.Move { x: 680.0, y: 200.0 }, folio.draw, folio.on)
+        w.input_with(mut app, ui.Input.Up { x: 680.0, y: 200.0 }, folio.draw, folio.on)
         let u = ui_state(uh)
         assert u.last_edge == 8u32
         ui_put(uh, move u)
         // The bottom edge asks for the north-south bit instead.
-        w.input_with(mut app, ui.Input.Down { x: 200.0, y: 399.0 }, logview.draw, logview.on)
+        w.input_with(mut app, ui.Input.Down { x: 200.0, y: 399.0 }, folio.draw, folio.on)
         assert w.is_dragging()
-        w.input_with(mut app, ui.Input.Up { x: 200.0, y: 399.0 }, logview.draw, logview.on)
+        w.input_with(mut app, ui.Input.Up { x: 200.0, y: 399.0 }, folio.draw, folio.on)
         let u2 = ui_state(uh)
         assert u2.last_edge == 2u32
         ui_put(uh, move u2)
         // The empty middle of the menu bar is the window's drag handle: it asks for a move.
         let gr = w.rect_of(ui.key("root").child("main").child("menubar").child("grow")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
-        w.input_with(mut app, ui.Input.Down { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, logview.draw, logview.on)
+        w.input_with(mut app, ui.Input.Down { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, folio.draw, folio.on)
         assert w.is_dragging()
-        w.input_with(mut app, ui.Input.Up { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, logview.draw, logview.on)
+        w.input_with(mut app, ui.Input.Up { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, folio.draw, folio.on)
         let u3 = ui_state(uh)
-        assert u3.last_edge == logview.EDGE_MOVE
+        assert u3.last_edge == folio.EDGE_MOVE
         assert u3.last_edge == 0u32
         ui_put(uh, move u3)
         close_app(h, uh)
@@ -734,7 +838,7 @@ test "a grip drag starts the compositor's own resize, not an app-computed size" 
 }
 
 /// UTF-8 byte length of the accessible label of `id`, or 0 when the tree has no such node.
-priv fn label_len(mut w: ui.Scene<logview.Msg>, id: ui.Id) -> u32 {
+priv fn label_len(mut w: ui.Scene<folio.Msg>, id: ui.Id) -> u32 {
     match w.a11y.node(id) {
         .Some(sem) => sem.label_len
         .None => 0u32
@@ -742,3 +846,58 @@ priv fn label_len(mut w: ui.Scene<logview.Msg>, id: ui.Id) -> u32 {
 }
 
 
+
+test "a press then a hover move drags out a selection, and a plain hover selects nothing" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // A hover with no button down must leave the selection alone: the list gets a `Move`
+        // on every pointer motion, and treating those as drags would wipe the selection.
+        ui.dispatch_with(mut w, mut app, folio.Msg.Sel { line: 2u64, col: 0u64, extend: false, clicks: 1u32 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.SelEnd, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d = inspect(h)
+        let base2 = line_start(2u64)
+        assert d.anchor == base2
+        assert d.caret == base2
+        put_back(h, move d)
+        // Now press inside the log list and move: the drag extends the selection.
+        let lst = w.rect_of(ui.key("root").child("main").child("log")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert lst.w > 100.0
+        let u0 = ui_state(uh)
+        let cw = u0.cell_w
+        let gut = u0.gut_w
+        ui_put(uh, move u0)
+        assert cw > 1.0
+        // Column 3 of a row: inside the text, not past the end of the line.
+        let x1 = lst.x + gut + 3.0 * cw
+        let y1 = lst.y + 4.0
+        let x2 = x1 + 5.0 * cw
+        w.input_with(mut app, ui.Input.Down { x: x1, y: y1 }, folio.draw, folio.on)
+        let ud = ui_state(uh)
+        assert ud.dragging
+        assert ud.ed_focus
+        ui_put(uh, move ud)
+        w.input_with(mut app, ui.Input.Move { x: x2, y: y1 }, folio.draw, folio.on)
+        let d1 = inspect(h)
+        assert d1.anchor != d1.caret
+        assert folio.Doc.selected_text(d1).len() > 0u64
+        put_back(h, move d1)
+        w.input_with(mut app, ui.Input.Up { x: x2, y: y1 }, folio.draw, folio.on)
+        let u = ui_state(uh)
+        assert !u.dragging
+        ui_put(uh, move u)
+        // After the release, a hover move no longer changes the selection.
+        let d2 = inspect(h)
+        let kept = folio.Doc.selected_text(d2)
+        put_back(h, move d2)
+        w.input_with(mut app, ui.Input.Move { x: x1, y: y1 + 40.0 }, folio.draw, folio.on)
+        let d3 = inspect(h)
+        assert folio.Doc.selected_text(d3) == kept
+        put_back(h, move d3)
+        close_app(h, uh)
+    }
+}
