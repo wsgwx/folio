@@ -48,11 +48,14 @@ struct Pal {
     mark: u32 = 0xf59e0bu32
     mark_a: f32 = 0.38
     /// Line-number ink.
-    gutter: u32 = 0x52525bu32
+    gutter: u32 = 0x6b6b76u32
     /// Match-panel row under the pointer's last jump.
     sel: u32 = 0xdc2626u32
     /// Ink of a line that matched the query, which sits on `band` instead of `bg`.
     hit_text: u32 = 0xfafafau32
+    /// Ink that sits on `accent` (the active menu, the selected chip). White reads on Midnight's
+    /// red; Nord's pale cyan and the three warm accents need dark ink instead.
+    on_accent: u32 = 0xffffffu32
     /// True for palettes whose `bg` is light, so native window chrome and text tint agree.
     light: bool = false
 }
@@ -75,32 +78,32 @@ fn pal_of(ix: u64) -> Pal {
         1u64 => Pal {
             bg: 0xffffffffu32, surface: 0xf4f4f5u32, border: 0xe4e4e7u32, text: 0x18181bu32,
             muted: 0x52525bu32, subtle: 0x71717au32, accent: 0xdc2626u32, band: 0xfdf3e3u32,
-            cur: 0xd4d4d8u32, mark: 0xf59e0bu32, mark_a: 0.55, gutter: 0xa1a1aau32,
+            cur: 0xd4d4d8u32, mark: 0xf59e0bu32, mark_a: 0.55, gutter: 0x8a8a94u32,
             sel: 0xdc2626u32, hit_text: 0x18181bu32, light: true,
         }
         2u64 => Pal {
             bg: 0x2e3440u32, surface: 0x3b4252u32, border: 0x434c5eu32, text: 0xeceff4u32,
             muted: 0xa3adc2u32, subtle: 0x7b88a1u32, accent: 0x88c0d0u32, band: 0x3b4252u32,
-            cur: 0x434c5eu32, mark: 0xebcb8bu32, mark_a: 0.32, gutter: 0x616e88u32,
-            sel: 0x5e81acu32,
+            cur: 0x434c5eu32, mark: 0xebcb8bu32, mark_a: 0.32, gutter: 0x74809au32,
+            sel: 0x5e81acu32, on_accent: 0x000000u32,
         }
         3u64 => Pal {
             bg: 0x282828u32, surface: 0x3c3836u32, border: 0x504945u32, text: 0xebdbb2u32,
             muted: 0xa89984u32, subtle: 0x928374u32, accent: 0xfb4934u32, band: 0x32302fu32,
-            cur: 0x504945u32, mark: 0xfabd2fu32, mark_a: 0.30, gutter: 0x7c6f64u32,
-            sel: 0xd65d0eu32,
+            cur: 0x504945u32, mark: 0xfabd2fu32, mark_a: 0.30, gutter: 0x928374u32,
+            sel: 0xd65d0eu32, on_accent: 0x000000u32,
         }
         4u64 => Pal {
             bg: 0x002b36u32, surface: 0x073642u32, border: 0x586e75u32, text: 0x93a1a1u32,
             muted: 0x839496u32, subtle: 0x657b83u32, accent: 0x268bd2u32, band: 0x073642u32,
-            cur: 0x0e4b57u32, mark: 0xb58900u32, mark_a: 0.34, gutter: 0x586e75u32,
-            sel: 0x268bd2u32,
+            cur: 0x0e4b57u32, mark: 0xb58900u32, mark_a: 0.34, gutter: 0x6a8189u32,
+            sel: 0x268bd2u32, on_accent: 0x000000u32,
         }
         5u64 => Pal {
             bg: 0x272822u32, surface: 0x3e3d32u32, border: 0x49483eu32, text: 0xf8f8f2u32,
             muted: 0xa6a28au32, subtle: 0x75715eu32, accent: 0xf92672u32, band: 0x3e3d32u32,
-            cur: 0x49483eu32, mark: 0xe6db74u32, mark_a: 0.30, gutter: 0x75715eu32,
-            sel: 0xf92672u32,
+            cur: 0x49483eu32, mark: 0xe6db74u32, mark_a: 0.30, gutter: 0x8b8772u32,
+            sel: 0xf92672u32, on_accent: 0x000000u32,
         }
         _ => Pal {}
     }
@@ -317,9 +320,25 @@ fn draw_doc(mut v: ui.View<Msg>, mut d: Doc, mut u: Ui) {
     draw_status(mut v, d, u, p, font)
     v.end(move col)
     draw_keys(mut v)
-    if u.overlay != 0u64 { draw_overlay(mut v, u, p, font, vp.w, vp.h) }
-    draw_grips(mut v, p)
+    if u.overlay != 0u64 {
+        draw_overlay(mut v, u, p, font, vp.w, vp.h)
+    } else {
+        // Only when nothing is modal: an open panel's scrim must keep the edge to itself.
+        draw_grips(mut v, p)
+    }
     v.end(move root)
+}
+
+/// Resize the window from inside the app: the toolkit's `set_logical_size` only moves the shell
+/// and the GPU target, and on Linux it re-stamps a queued resize but never queues one — so when
+/// nothing is repainting the viewport stays put and the drag does nothing. Sending the matching
+/// `EV_RESIZE` makes the scene see the new size on its next frame (and reflow every list).
+fn apply_size(host: u64, w: f32, h: f32) needs { ui.WindowHost } {
+    let wi = w.to_u32()
+    let hi = h.to_u32()
+    ui.WindowHost.set_logical_size(host, wi, hi)
+    let _ = ui.WindowHost.post_event(host, ui.engine.EV_RESIZE.to_u64(), 0u64,
+        wi.to_i64() * 16i64, hi.to_i64() * 16i64)
 }
 
 /// The size a grip drag asks for: the size at drag start plus the pointer delta, never below the
@@ -411,7 +430,7 @@ fn draw_menubar(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
         pressed_bg: .Some(c(p.accent, 1.0))
         radius: 6.0
         pad: ui.Insets.xy(8.0, 3.0)
-        color: .Some(c(p.text, 1.0))
+        color: .Some(c(p.on_accent, 1.0))
         font
     })
     let file_st = if open_ix == 1u64 { on_st } else { bst }
@@ -783,11 +802,11 @@ fn draw_settings(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     for i in 0..(THEME_N + 1u64) / 2u64 {
         let a = i * 2u64
         let b = a + 1u64
-        let row = v.open_row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: GAP })
-        v.button_box("theme", theme_name(a), ui.Sizing.Fill, ui.Sizing.Fill,
+        let row = v.open_row_at("theme_row", i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: GAP })
+        v.button_box("theme_a", theme_name(a), ui.Sizing.Fill, ui.Sizing.Fill,
             chip_style(mut v, p, font, a == u.theme), Msg.SetTheme { ix: a })
         if b < THEME_N {
-            v.button_box("theme", theme_name(b), ui.Sizing.Fill, ui.Sizing.Fill,
+            v.button_box("theme_b", theme_name(b), ui.Sizing.Fill, ui.Sizing.Fill,
                 chip_style(mut v, p, font, b == u.theme), Msg.SetTheme { ix: b })
         } else {
             v.spacer("pad", ui.Sizing.Fill, ui.Sizing.Fill)
@@ -798,11 +817,11 @@ fn draw_settings(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     for i in 0..(FONT_N + 1u64) / 2u64 {
         let a = i * 2u64
         let b = a + 1u64
-        let row = v.open_row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: GAP })
-        v.button_box("font", FONTS[a], ui.Sizing.Fill, ui.Sizing.Fill,
+        let row = v.open_row_at("font_row", i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: GAP })
+        v.button_box("font_a", FONTS[a], ui.Sizing.Fill, ui.Sizing.Fill,
             chip_style(mut v, p, font, a == u.font_ix), Msg.SetFont { ix: a })
         if b < FONT_N {
-            v.button_box("font", FONTS[b], ui.Sizing.Fill, ui.Sizing.Fill,
+            v.button_box("font_b", FONTS[b], ui.Sizing.Fill, ui.Sizing.Fill,
                 chip_style(mut v, p, font, b == u.font_ix), Msg.SetFont { ix: b })
         } else {
             v.spacer("pad", ui.Sizing.Fill, ui.Sizing.Fill)
@@ -921,13 +940,15 @@ fn chip_style(mut v: ui.View<Msg>, p: Pal, font: ui.Font, on: bool) -> ui.StyleI
     let bg = if on { c(p.accent, 0.85) } else { c(p.bg, 1.0) }
     v.style(ui.Style {
         bg: .Some(bg)
-        hover_bg: .Some(c(p.border, 1.0))
+        hover_bg: .Some(if on { c(p.accent, 1.0) } else { c(p.border, 1.0) })
         pressed_bg: .Some(c(p.accent, 1.0))
         border_w: 1.0
         border: .Some(c(p.border, 1.0))
         radius: 6.0
         pad: ui.Insets.xy(10.0, 4.0)
-        color: .Some(c(p.text, 1.0))
+        color: .Some(c(if on { p.on_accent } else { p.text }, 1.0))
+        hover_color: .Some(c(if on { p.on_accent } else { p.text }, 1.0))
+        pressed_color: .Some(c(p.on_accent, 1.0))
         font
     })
 }
@@ -1004,7 +1025,7 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             // Only when the viewport is still the full-screen one: a compositor that named a size
             // in its configure has already told the toolkit where the window went.
             if u.pre_fs_w > 0.0 && u.pre_fs_h > 0.0 && u.vp_w == u.fs_w && u.vp_h == u.fs_h {
-                ui.WindowHost.set_logical_size(host, u.pre_fs_w.to_u32(), u.pre_fs_h.to_u32())
+                apply_size(host, u.pre_fs_w, u.pre_fs_h)
             }
         }
         .Menu { ix } => {
@@ -1118,7 +1139,7 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
         .GripMove { dx, dy } => {
             if !u.fs && u.grip_w > 0.0 && u.grip_h > 0.0 {
                 let (nw, nh) = grip_size(u.grip_w, u.grip_h, dx, dy)
-                ui.WindowHost.set_logical_size(host, nw.to_u32(), nh.to_u32())
+                apply_size(host, nw, nh)
             }
         }
         .GripHover { kind } => {

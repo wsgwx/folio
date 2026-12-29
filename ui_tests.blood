@@ -638,6 +638,65 @@ test "the menu bar, search controls and result panel are all reachable by key" {
     }
 }
 
+test "the settings dialog gives every chip its own node id and message" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        ui.dispatch_with(mut w, mut app, logview.Msg.Settings, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        // Two chips share a row: if both used the same key, the second would be unreachable.
+        let n = w.slab.v.decl.id.len()
+        let dup: u64 = 0u64
+        for i in 0..n {
+            for j in (i + 1u64)..n {
+                if w.slab.v.decl.id[i] == w.slab.v.decl.id[j] { dup = dup + 1u64 }
+            }
+        }
+        assert dup == 0u64
+        // The right-hand chips must carry their own theme, not the left neighbour's.
+        let light = button_id_by_label(mut w, "Light")
+        assert !light.is_none()
+        w.input_with(mut app, ui.Input.Activate { id: light }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let u = ui_state(uh)
+        assert u.theme == 1u64
+        ui_put(uh, move u)
+        let gruvbox = button_id_by_label(mut w, "Gruvbox")
+        w.input_with(mut app, ui.Input.Activate { id: gruvbox }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let u2 = ui_state(uh)
+        assert u2.theme == 3u64
+        ui_put(uh, move u2)
+        // Same for fonts: "DejaVu Sans Mono" (right column, second row) is font 3.
+        let dejavu = button_id_by_label(mut w, "DejaVu Sans Mono")
+        w.input_with(mut app, ui.Input.Activate { id: dejavu }, logview.draw, logview.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, logview.draw)
+        let u3 = ui_state(uh)
+        assert u3.font_ix == 3u64
+        ui_put(uh, move u3)
+        close_app(h, uh)
+    }
+}
+
+/// The `ui.Id` of the button whose label is exactly `label`, or `ui.Id.none()`.
+priv fn button_id_by_label(mut w: ui.Scene<logview.Msg>, label: str) -> ui.Id {
+    let d = w.slab.v.decl
+    let want = std.bytes.of_str(label)
+    for i in 0..d.id.len() {
+        if !(d.kind[i] is ui.engine.Kind.Button) { continue }
+        let at = d.text_at[i].to_u64()
+        let len = d.text_len[i].to_u64()
+        if len != want.len() { continue }
+        let same = for k in 0..len {
+            if d.bytes.items[at + k] != want[k] { break false }
+        } else { true }
+        if same { return d.id[i] }
+    }
+    ui.Id.none()
+}
+
 test "dragging the window edge grip asks for a new size and clamps at the minimum" {
     provide { std.os.Libc, ui.WindowHost } {
         let (app, h, uh) = open_app(sample_log())
@@ -669,3 +728,4 @@ priv fn label_len(mut w: ui.Scene<logview.Msg>, id: ui.Id) -> u32 {
         .None => 0u32
     }
 }
+
