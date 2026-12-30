@@ -21,7 +21,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC="$HOME/.local/blood-tools/bin/wgpu-clang"   # clang + wgpu-native for pkg/ui
 
 blood check                       # type/ownership check
-blood test                        # 51 tests, no GPU or window needed
+blood test                        # 54 tests, no GPU or window needed
 blood lint                        # 0 findings
 blood build folio.main -o ./folio
 
@@ -69,6 +69,9 @@ The layout is kate-like, top to bottom: **menu bar**, **log view**, **search fie
   select a fragment of a hit line, double click for the word, triple click for the whole line,
   `Ctrl+C` copies exactly what is selected there (a selection in the panel is kept apart from the
   log's, so the two never move one another; the last press decides which one `Ctrl+C` takes).
+  Dragging across several rows copies those *hit* rows one per line — never the non-matching
+  lines that sit between them in the file, since the panel does not show those; dragging inside
+  one row copies just the columns under the band.
   `Edit → Copy all matches` copies every hit line. Its header reads `200 个匹配` (`(已达上限)`
   once the 200 000 cap is hit). The grip strip between the log and the panel drags the split up
   and down, so the panel can be sized to the log you are reading; both ends are clamped

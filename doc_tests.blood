@@ -354,3 +354,41 @@ test "a byte range maps to columns and text for any range" {
     assert folio.Doc.range_text(d, std.u64.MAX, 5u64) == ""
     done(move d)
 }
+
+test "a multi-row match selection copies only the hit rows, not the lines between them" {
+    // Hits at lines 0 and 6; lines 1..5 in between do NOT contain the query.
+    let d = doc_of(
+        "ERROR one\nplain a\nplain b\nplain c\nplain d\nplain e\nERROR two\n")
+    folio.Doc.start_search(mut d, "ERROR", true)
+    while folio.Doc.search_step(mut d) {}
+    assert folio.Doc.hit_count(d) == 2u64
+    // Drag from the start of hit 0's row to the end of hit 1's row: the byte range spans lines
+    // 0..6 in the document, but the panel only lists two rows, so only those two are copied.
+    let a = folio.Doc.hit_offset_at(d, 0u64, 0u64)
+    let b = folio.Doc.hit_offset_at(d, 1u64, 9u64)
+    folio.Doc.select_hit_bytes(mut d, a, b)
+    assert folio.Doc.hit_selected_text(d) == "ERROR one\nERROR two"
+    // The band is drawn on the two hit rows and nowhere else.
+    assert folio.Doc.hit_sel_cols(d, 0u64).0
+    assert !folio.Doc.hit_sel_cols(d, 1u64).0
+    assert !folio.Doc.hit_sel_cols(d, 3u64).0
+    assert folio.Doc.hit_sel_cols(d, 6u64).0
+    done(move d)
+}
+
+test "a match selection inside one row copies just those columns, CJK included" {
+    let d = doc_of("行 ERROR 结束\n")
+    folio.Doc.start_search(mut d, "ERROR", true)
+    while folio.Doc.search_step(mut d) {}
+    let a = folio.Doc.hit_offset_at(d, 0u64, 3u64)
+    let b = folio.Doc.hit_offset_at(d, 0u64, 8u64)
+    folio.Doc.select_hit_bytes(mut d, a, b)
+    assert folio.Doc.hit_selected_text(d) == "ERROR"
+    // Column 2..5 covers the wide CJK scalar plus one column of the next one, so only the scalar
+    // whose cells it fully covers comes back.
+    let a2 = folio.Doc.hit_offset_at(d, 0u64, 0u64)
+    let b2 = folio.Doc.hit_offset_at(d, 0u64, 2u64)
+    folio.Doc.select_hit_bytes(mut d, a2, b2)
+    assert folio.Doc.hit_selected_text(d) == "行"
+    done(move d)
+}

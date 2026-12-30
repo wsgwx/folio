@@ -1187,3 +1187,27 @@ test "clicking a file in the browser loads it into the viewer" {
         close_app(h, uh)
     }
 }
+
+test "dragging across two match rows copies those two rows and nothing between them" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "ERROR" }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // Hits are lines 0, 10, 20, ...; a drag from hit 0 to hit 1 spans lines 0..10 in the file
+        // but only two rows in the panel.
+        ui.dispatch_with(mut w, mut app,
+            folio.Msg.HitSel { hit: 0u64, col: 0u64, extend: false, clicks: 1u32 }, folio.draw, folio.on)
+        ui.dispatch_with(mut w, mut app,
+            folio.Msg.HitSel { hit: 1u64, col: 30u64, extend: true, clicks: 0u32 }, folio.draw, folio.on)
+        let d = inspect(h)
+        let got = folio.Doc.hit_selected_text(d)
+        assert got == "line 0 ERROR something\nline 10 ERROR something"
+        // No plain line leaked in from between the two hits.
+        assert !got.contains("line 1 plain")
+        put_back(h, move d)
+        close_app(h, uh)
+    }
+}

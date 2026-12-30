@@ -367,11 +367,7 @@ pub fn Doc.has_selection(d: Doc) -> bool {
 /// The selected bytes as text; empty when nothing is selected.
 pub fn Doc.selected_text(d: Doc) -> str {
     let (lo, hi) = Doc.selection(d)
-    if lo == std.u64.MAX || hi <= lo { return "" }
-    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
-    let end = if hi > raw.len { raw.len } else { hi }
-    if end <= lo { return "" }
-    std.text.from_utf8_lossy(raw[lo..end])
+    Doc.range_text(d, lo, hi)
 }
 
 /// Places a selection on the byte range `[lo, hi)`; either order is accepted, out-of-range
@@ -852,10 +848,67 @@ pub fn Doc.hit_has_selection(d: Doc) -> bool {
     d.h_anchor != std.u64.MAX && d.h_caret != std.u64.MAX && d.h_anchor != d.h_caret
 }
 
-/// The match panel's selected text; empty when nothing is selected.
+/// The match panel's selected text: one line per hit row the selection covers, each cut to the
+/// columns the selection names inside that row.
+///
+/// The panel shows hit rows only, and consecutive hits are often many lines apart in the file, so
+/// the selection cannot be read as one contiguous byte range — that would copy every line between
+/// two hits. Instead the selection is laid over just the hit rows that fall inside the byte range,
+/// the way the panel draws it, and those rows are what gets copied.
 pub fn Doc.hit_selected_text(d: Doc) -> str {
     let (lo, hi) = Doc.hit_selection(d)
-    Doc.range_text(d, lo, hi)
+    if lo == std.u64.MAX || hi <= lo { return "" }
+    let n = d.hits.len()
+    let b = std.text.Builder.new()
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        let (on, c0, c1, cont) = Doc.hit_sel_cols(d, d.hits[i])
+        if on {
+            let raw = Doc.line_text(d, d.hits[i], LINE_CAP)
+            let part = cut_cols(raw, c0, c1, cont)
+            if part.len() > 0u64 {
+                if !first { b.push_str("\n") }
+                b.push_str(part)
+                first = false
+            }
+        }
+        i = i + 1u64
+    }
+    b.finish()
+}
+
+/// The slice of `line` that display columns `[c0, c1)` cover, or the rest of the line when `cont`
+/// says the selection runs on past its end. Walks the scalars once, counting columns the way
+/// `Doc.sel_cols` does, so wide characters land where their band is drawn.
+fn cut_cols(line: str, c0: u64, c1: u64, cont: bool) -> str {
+    let sb: [u8] = line
+    let n = sb.len()
+    let from: u64 = std.u64.MAX
+    let to: u64 = 0u64
+    let cols: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = sb[i]
+        if (b & 0xC0u8) != 0x80u8 {
+            let w = scalar_cols(std.text.scalar_at(line, i))
+            let inside = cols >= c0 && (cont || (cols + w) <= c1)
+            let j = i + 1u64
+            while j < n && (sb[j] & 0xC0u8) == 0x80u8 { j = j + 1u64 }
+            if inside {
+                if from == std.u64.MAX { from = i }
+                to = j
+            }
+            cols = cols + w
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    if from == std.u64.MAX || to <= from { return "" }
+    let out = std.text.Builder.with_capacity(to - from)
+    out.push_str_range(line, from, to - from)
+    out.finish()
 }
 
 /// Places the match panel's selection on `[lo, hi)`, clamped to the document.
@@ -872,8 +925,11 @@ pub fn Doc.clear_hit_selection(mut d: Doc) {
 }
 
 /// Display columns of the match panel's selection on line `r`, in the same shape as
-/// `Doc.sel_cols`.
+/// `Doc.sel_cols`. A line the panel does not list as a hit shows no selection band, however the
+/// byte range happens to fall: the panel only ever draws hit rows, so the band must match what
+/// `hit_selected_text` would copy.
 pub fn Doc.hit_sel_cols(d: Doc, r: u64) -> (bool, u64, u64, bool) {
+    if !Doc.is_hit_line(d, r) { return (false, 0u64, 0u64, false) }
     let (a, b) = Doc.hit_selection(d)
     Doc.range_cols(d, a, b, r)
 }
