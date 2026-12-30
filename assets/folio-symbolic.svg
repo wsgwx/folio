@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Folio">
+  <title>Folio</title>
+  <!-- Monochrome variant: the sheet outline, its fold, the marked line. Follows the icon theme's
+       foreground colour, so a symbolic panel can tint it. -->
+  <g fill="currentColor">
+    <path d="M40 20h40l16 16v68a8 8 0 0 1-8 8H40a8 8 0 0 1-8-8V28a8 8 0 0 1 8-8zm2 8a4 4 0 0 0-4 4v76a4 4 0 0 0 4 4h44a4 4 0 0 0 4-4V42h-14a6 6 0 0 1-6-6V28z" fill-opacity="0.9"/>
+    <rect x="44" y="44" width="28" height="6" rx="3"/>
+    <rect x="44" y="56" width="20" height="6" rx="3" fill-opacity="0.6"/>
+    <rect x="42" y="68" width="42" height="10" rx="4"/>
+    <rect x="44" y="84" width="26" height="6" rx="3" fill-opacity="0.6"/>
+    <rect x="44" y="96" width="34" height="6" rx="3" fill-opacity="0.6"/>
+  </g>
+</svg>

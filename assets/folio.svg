@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Folio">
+  <title>Folio</title>
+  <defs>
+    <linearGradient id="plate" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2a2a33"/>
+      <stop offset="100%" stop-color="#101014"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e2dfd8"/>
+    </linearGradient>
+    <linearGradient id="under" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#cfccc4"/>
+      <stop offset="100%" stop-color="#a9a69e"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c9c6be"/>
+      <stop offset="100%" stop-color="#9d9a92"/>
+    </linearGradient>
+    <filter id="shadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="#000000" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+
+  <!-- deep plate with a hairline edge, the palette the app opens on -->
+  <rect width="128" height="128" rx="28" fill="url(#plate)"/>
+  <rect x="1" y="1" width="126" height="126" rx="27" fill="none" stroke="#454553" stroke-width="2"/>
+
+  <!-- a folio: a sheet folded once, so two leaves show. The one behind sits lower and right. -->
+  <g filter="url(#shadow)">
+    <path fill="url(#under)" d="M44 30h40l18 18v56a7 7 0 0 1-7 7H44a7 7 0 0 1-7-7V37a7 7 0 0 1 7-7z" opacity="0.9"/>
+    <path fill="url(#paper)" d="M32 24h38l18 18v66a8 8 0 0 1-8 8H32a8 8 0 0 1-8-8V32a8 8 0 0 1 8-8z"/>
+    <path fill="url(#fold)" d="M70 24v13a6 6 0 0 0 6 6h12z"/>
+  </g>
+
+  <!-- the gutter: quiet ticks like the app's line numbers, one in the accent -->
+  <g>
+    <rect x="31" y="37" width="5" height="4" rx="2" fill="#9a978f"/>
+    <rect x="31" y="47" width="5" height="4" rx="2" fill="#9a978f"/>
+    <rect x="31" y="57" width="5" height="4" rx="2" fill="#dc2626"/>
+    <rect x="31" y="67" width="5" height="4" rx="2" fill="#9a978f"/>
+    <rect x="31" y="77" width="5" height="4" rx="2" fill="#9a978f"/>
+    <rect x="31" y="87" width="5" height="4" rx="2" fill="#9a978f"/>
+    <rect x="31" y="97" width="5" height="4" rx="2" fill="#9a978f"/>
+  </g>
+
+  <!-- text rows -->
+  <g fill="#b3b0a8">
+    <rect x="43" y="37" width="34" height="5" rx="2.5"/>
+    <rect x="43" y="47" width="24" height="5" rx="2.5"/>
+    <rect x="43" y="67" width="40" height="5" rx="2.5"/>
+    <rect x="43" y="77" width="26" height="5" rx="2.5"/>
+    <rect x="43" y="87" width="34" height="5" rx="2.5"/>
+    <rect x="43" y="97" width="22" height="5" rx="2.5"/>
+  </g>
+
+  <!-- the hit line: amber mark under dark ink, the app's own highlight colours -->
+  <rect x="41" y="54" width="48" height="12" rx="4" fill="#f59e0b"/>
+  <rect x="45" y="57.5" width="30" height="5" rx="2.5" fill="#3a2a06"/>
+
+  <!-- the caret after the marked row, the editor's other half -->
+  <rect x="78" y="55.5" width="2.5" height="9" rx="1.25" fill="#dc2626"/>
+</svg>

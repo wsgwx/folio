@@ -1,5 +1,14 @@
 # folio
 
+<p align="center">
+  <img src="assets/folio.svg" alt="Folio" width="128" height="128">
+</p>
+
+<p align="center">
+  <a href="https://awesome-blood.com/"><img src="https://awesome-blood.com/badges/written-in-blood.svg" alt="Written in Blood" width="115" height="20"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+</p>
+
 **Folio** —— 一个能看也能改的文本 / 日志编辑器：几百 MB 的日志秒开、滚动流畅、全文件搜索不卡窗口；
 可以像普通编辑器一样拖选任意字符、打字修改、撤销重做、保存回文件。界面为中文，支持 CJK 等宽
 字体、缩放、六套主题、边缘拖动改变窗口大小。
@@ -41,6 +50,56 @@ Options:
 | `--zoom PT` | Starting font size in points (default `12.5`). |
 | `--panel NAME` | Open with a panel showing: `menu`, `settings`, `open`, `about`. Also freezes input, so it exists for headless screenshots. |
 | `--headless-render PNG --frames N` | Paint `N` frames offscreen and write a PNG (no window). |
+
+### Install for the desktop
+
+The launcher and the icon live in `assets/` and `packaging/`. Installing them puts Folio in the
+application grid under its own icon and lets a file manager open a log with it:
+
+```sh
+install -Dm755 ./folio ~/.local/bin/folio
+
+ICON=$HOME/.local/share/icons/hicolor
+install -Dm644 assets/folio.svg           "$ICON/scalable/apps/folio.svg"
+install -Dm644 assets/folio-symbolic.svg  "$ICON/symbolic/apps/folio-symbolic.svg"
+install -Dm644 packaging/folio.desktop    "$HOME/.local/share/applications/folio.desktop"
+
+gtk-update-icon-cache -f -t "$ICON" 2>/dev/null || true
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+```
+
+`packaging/folio.desktop` uses `Icon=folio` and `Exec=folio %f`, so it works wherever `folio` is
+on `PATH`; to pin an absolute path, edit `Exec=` to point at the binary.
+
+### The icon
+
+`assets/folio.svg` is a folio sheet — a page folded once, so two leaves show: the line-number
+gutter on the left, one row marked in the app's own amber with dark ink, and the caret in the
+app's accent red. The plate is the deep palette the window opens on.
+
+`assets/folio-symbolic.svg` is the same drawing in `currentColor`, for symbolic panels that
+follow the system theme. Rasterised sizes for the hicolor theme come from Rsvg, the same library
+the desktop uses:
+
+```sh
+python3 - <<'ICON'
+import gi, os
+gi.require_version('Rsvg', '2.0')
+from gi.repository import Rsvg
+import cairo
+
+base = os.path.expanduser('~/.local/share/icons/hicolor')
+h = Rsvg.Handle.new_from_file('assets/folio.svg')
+for size in (16, 24, 32, 48, 64, 128, 256, 512):
+    d = f'{base}/{size}x{size}/apps'
+    os.makedirs(d, exist_ok=True)
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    cr = cairo.Context(surf)
+    vp = Rsvg.Rectangle(); vp.x = vp.y = 0; vp.width = vp.height = size
+    h.render_document(cr, vp)
+    surf.write_to_png(f'{d}/folio.png')
+ICON
+```
 
 ## What it does
 
@@ -260,13 +319,31 @@ stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
   ui_tests.blood    UI tests driven by a headless ui.Scene (draw, input, overlays)
   vendor/ui/        copy of the ui toolkit, patched with the Wayland toplevel move/resize
   vendor/…          the ui sibling packages it needs (abi, color, gpu, motion, ui.*)
-  LICENSE           MIT
-  folio           built binary (git-ignored)
+
+  assets/folio.svg           app icon (a folio sheet: gutter, amber hit row, caret)
+  assets/folio-symbolic.svg  monochrome variant in currentColor
+  packaging/folio.desktop    desktop entry (Icon=folio, Exec=folio %f)
+  .github/workflows/         ci.yml (check, lint, test) and release.yml (tag -> tarball)
+  LICENSE                    MIT
+  folio                      built binary (git-ignored)
 ```
 
 Tests run without a window or GPU:
 
 ```sh
-blood test                                     # all 40
+blood test                                     # all 54
 blood test -k "straddles" --show-output        # one test
 ```
+
+## License and credits
+
+MIT — see [LICENSE](LICENSE).
+
+Built with [Blood](https://github.com/anomalyco/blood) and its `pkg/ui` toolkit. The toolkit is
+vendored under `vendor/` as a workspace member so the window-manager requests it exports
+(`xdg_toplevel_move` / `resize` / minimize / maximize) can be added; every other package there is
+the upstream one. The `ui` copy is pinned in `workspace.blood`.
+
+Contributions and bug reports: [CONTRIBUTING.md](CONTRIBUTING.md). Reporting something that
+looks like a security problem: [SECURITY.md](SECURITY.md). What changed and when:
+[CHANGELOG.md](CHANGELOG.md).

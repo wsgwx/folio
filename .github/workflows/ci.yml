@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Blood is early pre-alpha; the installer is the documented way in (https://blood-lang.org).
+      # This project is checked and tested against 0.0.25.
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Clang
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+
+      - name: Version
+        run: blood --version
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      # No GPU and no window: the UI tests drive a headless ui.Scene with a fake shell.
+      - name: Test
+        run: blood test .

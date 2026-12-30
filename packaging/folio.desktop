@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Folio
+Comment=Log viewer and plain text editor
+Exec=folio %f
+Icon=folio
+Terminal=false
+Categories=Utility;TextTools;
+MimeType=text/plain;application/x-log;
+StartupWMClass=folio

@@ -1,0 +1,43 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # `pkg/ui` compiles its native host with Clang and needs wgpu-native; see the README's
+      # "Build and run" section for what BLOOD_CC must point at on a workstation.
+      - name: Install Clang
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+
+      - name: Build
+        run: blood build folio.main --release -o ./folio
+
+      - name: Test
+        run: blood test .
+
+      - name: Package
+        run: |
+          mkdir -p dist/share/icons/hicolor/scalable/apps dist/share/icons/hicolor/symbolic/apps dist/share/applications
+          cp folio dist/
+          install -Dm644 assets/folio.svg dist/share/icons/hicolor/scalable/apps/folio.svg
+          install -Dm644 assets/folio-symbolic.svg dist/share/icons/hicolor/symbolic/apps/folio-symbolic.svg
+          install -Dm644 packaging/folio.desktop dist/share/applications/folio.desktop
+          tar -C dist -czf "folio-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" .
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: folio-*.tar.gz
