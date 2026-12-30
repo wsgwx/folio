@@ -17,6 +17,8 @@ priv const MENU_H: f32 = 30.0
 priv const MENU_W: f32 = 72.0
 /// A window-control button on the right end of the bar (iconify / maximize / close).
 priv const WIN_BTN_W: f32 = 30.0
+/// Narrowest a menu button can get: two CJK glyphs at 12.5pt plus the 8pt side padding.
+priv const MENU_MIN_W: f32 = 42.0
 priv const SEARCH_H: f32 = 34.0
 priv const STATUS_H: f32 = 18.0
 priv const HDR_H: f32 = 18.0
@@ -462,6 +464,23 @@ fn grip_strip(mut v: ui.View<Msg>, key: str, vertical: bool, edges: u32, p: Pal)
     })
 }
 
+/// How wide each menu button can be, given the window width. `MENU_W` when there is room; less
+/// when there is not, so the window controls on the right stay on screen. `MENU_MIN_W` is the
+/// narrowest that still fits two CJK glyphs with their padding.
+fn menu_btn_w(vp_w: f32) -> f32 {
+    let fixed = ROOT_PAD * 2.0 + 3.0 * (WIN_BTN_W + 2.0) + 8.0 + 4.0 * 2.0
+    let rest = vp_w - fixed
+    let each = (rest - 4.0 * 2.0) / 5.0
+    if each >= MENU_W { MENU_W } else if each < MENU_MIN_W { MENU_MIN_W } else { each }
+}
+
+/// Width left in the menu bar for the font readout, once the five menu buttons and the three
+/// window controls (plus their gaps) have taken theirs.
+fn barq_avail(vp_w: f32) -> f32 {
+    let rest = vp_w - ROOT_PAD * 2.0 - 5.0 * (menu_btn_w(vp_w) + 2.0) - 8.0 - 3.0 * (WIN_BTN_W + 2.0)
+    if rest < 0.0 { 0.0 } else { rest - 8.0 }
+}
+
 fn draw_menubar(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     let bar = v.style(ui.Style {
         bg: .Some(c(p.surface, 1.0))
@@ -495,16 +514,19 @@ fn draw_menubar(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
         color: .Some(c(p.on_accent, 1.0))
         font
     })
+    // The menu buttons shrink with the window so the bar never pushes the window controls off
+    // the edge: at the minimum width (420pt) five 72pt buttons plus three 30pt ones do not fit.
+    let mw = menu_btn_w(u.vp_w)
     let file_st = if open_ix == 1u64 { on_st } else { bst }
     let edit_st = if open_ix == 2u64 { on_st } else { bst }
     let view_st = if open_ix == 3u64 { on_st } else { bst }
     let set_st = if open_ix == 4u64 { on_st } else { bst }
     let help_st = if open_ix == 5u64 { on_st } else { bst }
-    v.button_box("m_file", "文件", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, file_st, Msg.Menu { ix: 0u64 })
-    v.button_box("m_edit", "编辑", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, edit_st, Msg.Menu { ix: 1u64 })
-    v.button_box("m_view", "视图", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, view_st, Msg.Menu { ix: 2u64 })
-    v.button_box("m_set", "设置", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, set_st, Msg.Menu { ix: 3u64 })
-    v.button_box("m_help", "帮助", ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, help_st, Msg.Menu { ix: 4u64 })
+    v.button_box("m_file", "文件", ui.Sizing.Fixed { pt: mw }, ui.Sizing.Fill, file_st, Msg.Menu { ix: 0u64 })
+    v.button_box("m_edit", "编辑", ui.Sizing.Fixed { pt: mw }, ui.Sizing.Fill, edit_st, Msg.Menu { ix: 1u64 })
+    v.button_box("m_view", "视图", ui.Sizing.Fixed { pt: mw }, ui.Sizing.Fill, view_st, Msg.Menu { ix: 2u64 })
+    v.button_box("m_set", "设置", ui.Sizing.Fixed { pt: mw }, ui.Sizing.Fill, set_st, Msg.Menu { ix: 3u64 })
+    v.button_box("m_help", "帮助", ui.Sizing.Fixed { pt: mw }, ui.Sizing.Fill, help_st, Msg.Menu { ix: 4u64 })
     // Drag the empty middle of the bar to move the window: where the compositor draws no frame
     // (GNOME/Wayland has no xdg-decoration), a drag here is the only way to move it.
     let drag_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
@@ -515,8 +537,24 @@ fn draw_menubar(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
             _ => Option.None
         }
     })
+    // Wrapped in a clipping box: the readout can be longer than the space between the menu
+    // buttons and the window controls, and a `Hug` text node would simply draw its full width,
+    // straight across the minimize button. Clipping keeps it inside its slot. It trims from the
+    // right instead of the left, which is where the line is still readable.
     let qst = v.style(ui.Style { color: .Some(c(p.muted, 1.0)), font, skip_text_measure: true })
-    v.text_box("barq", query_summary(u, p), ui.Sizing.Hug, ui.Sizing.Fill, qst)
+    let qclip = v.style(ui.Style {
+        clip_children: true
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 }
+    })
+    let qbox = v.open_row("barq_box", ui.Box { w: .Hug, h: .Fill, style: qclip })
+    // Step the readout down to what the bar can hold: the full `字体 <face> <pt>`, then just the
+    // point size, then nothing. Clipping alone would leave half a glyph behind the buttons.
+    let room = barq_avail(u.vp_w)
+    let full = query_summary(u, p)
+    let short = short_summary(u)
+    let text = if v.measure_text(full, font) <= room { full } else if v.measure_text(short, font) <= room { short } else { "" }
+    v.text_box("barq", text, ui.Sizing.Hug, ui.Sizing.Fill, qst)
+    v.end(move qbox)
     // The three window buttons, the way a title bar has them: iconify, maximize/restore, close.
     // They ask the compositor to do the work (a client cannot iconify or maximize itself), which
     // is the only way where the compositor draws no frame of its own.
@@ -603,6 +641,15 @@ fn query_summary(u: Ui, p: Pal) -> str {
     b.push_str(FONTS[u.font_ix])
     b.push_str(" ")
     b.push_u64(u.font_pt.to_i64().to_u64())
+    b.finish()
+}
+
+/// The readout when the bar is too narrow for the face name: the point size alone, or the note.
+fn short_summary(u: Ui) -> str {
+    if u.note.len() > 0u64 { return u.note.clone() }
+    let b = std.text.Builder.new()
+    b.push_u64(u.font_pt.to_i64().to_u64())
+    b.push_str("pt")
     b.finish()
 }
 

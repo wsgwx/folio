@@ -977,3 +977,48 @@ test "the three window buttons are laid out and each press lands on its own butt
         close_app(h, uh)
     }
 }
+
+test "a narrow window keeps the window controls clear of the font readout" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        // The 520pt bar cannot hold and the full "字体 Sarasa Mono SC 12" readout: the readout
+        // must give way instead of drawing over the minimize button.
+        let w = ui.Scene.open<folio.Msg>(64, 520.0, 420.0)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let bar = ui.key("root").child("main").child("menubar")
+        let qbox = w.rect_of(bar.child("barq_box")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let rmin = w.rect_of(bar.child("w_min")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let rclose = w.rect_of(bar.child("w_close")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        // The readout ends before the minimize button starts, and all three buttons are inside
+        // the window (a 420pt window still fits five menu buttons and three window controls).
+        assert qbox.x + qbox.w <= rmin.x + 0.5
+        assert rclose.x + rclose.w <= 520.0
+        assert rmin.w > 5.0 && rclose.w > 5.0
+        let mf = w.rect_of(bar.child("m_file")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let mh = w.rect_of(bar.child("m_help")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        // The menu buttons shrank but are still ordered and inside the bar.
+        assert mf.w > 20.0
+        assert mh.x > mf.x
+        assert mh.x + mh.w <= rmin.x
+        close_app(h, uh)
+    }
+}
+
+test "the full font readout still shows when the bar has room" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = ui.Scene.open<folio.Msg>(64, 1100.0, 720.0)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let bar = ui.key("root").child("main").child("menubar")
+        let q = w.rect_of(bar.child("barq_box").child("barq")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let rmin = w.rect_of(bar.child("w_min")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let mf = w.rect_of(bar.child("m_file")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        // Room to spare: the menu buttons take their full width and the readout is complete.
+        assert mf.w == 72.0
+        assert q.w > 100.0
+        assert q.x + q.w <= rmin.x + 0.5
+        close_app(h, uh)
+    }
+}
