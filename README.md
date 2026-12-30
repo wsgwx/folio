@@ -30,7 +30,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC="$HOME/.local/blood-tools/bin/wgpu-clang"   # clang + wgpu-native for pkg/ui
 
 blood check                       # type/ownership check
-blood test                        # 54 tests, no GPU or window needed
+blood test                        # 58 tests, no GPU or window needed
 blood lint                        # 0 findings
 blood build folio.main -o ./folio
 
@@ -235,28 +235,69 @@ The UI text is Chinese, and the log view handles CJK text properly:
 
 ## Performance
 
-Measured on a 400 MB / 3 149 321-line generated log on this machine (`/tmp/big.log`):
+**中文速览**：400 MB / 315 万行的日志，folio `mmap` 后一次 `mask64` 扫描建行索引 **118 ms** 打开；
+整文件搜一遍（找不到的词）**136 ms**，命中到 20 万条上限 **75 ms**；每帧只渲染屏幕上那几十行，
+1000 帧的取行开销合计 **10 ms**。进程私有内存 **48 MB**（RSS 显示的 533 MB 几乎全是 mmap 的
+共享页缓存，随时可回收）。同样的文件 kate 25.12.3 要 **4.1 s** 才能用，私有堆 **1.14 GB**。
 
-| Step | Time |
-| --- | --- |
-| Open: mmap + build the line index with a 64-byte-at-a-time `mask64` sweep | **120 ms** |
-| Search `ERROR` → 200 000 hit lines (cap reached) | **73 ms** (15 chunks) |
-| Search `处理完成` → 200 000 hit lines | **37 ms** (3 chunks) |
-| Startup + 4 painted frames (headless render) | **0.21 s** |
-| Launch to idle, window mapped (`VmRSS` 537 MB) | **0.62 s** |
+Measured on this machine (6 cores, 38 GB RAM, Ubuntu, page cache warm) on a **400 MB /
+3 149 321-line** generated log (`/tmp/big.log`). folio's numbers come from
+`FOLIO_BENCH=/tmp/big.log blood test -k timing --show-output`, a test that calls exactly what the
+UI calls (open + index, the search loop, and one frame's worth of virtual-list work) and prints
+the timings; you can reproduce them against any log you have.
 
-Against `kate` (KDE 6 default editor) opening the same file, both measured as "launch to the
-point the process stops burning CPU" with the page cache warm:
-
-| | folio | kate |
+| Step | Time | Notes |
 | --- | --- | --- |
-| Load to idle | **0.62 s** | 3.24 s |
-| `VmRSS` | **537 MB** | 1349 MB |
-| `VmPeak` | 1.3 GB | 2.5 GB |
+| Open: `mmap` + build the line index | **118 ms** | one `mask64` sweep, 64 bytes at a time |
+| Search `ERROR` → 200 000 hit lines (cap reached) | **75 ms** | 15 chunks of 8 MiB |
+| Search a string that is not in the file (full scan) | **136 ms** | 50 chunks of 8 MiB |
+| 1 000 frames of the virtual list | **10 ms** | ~0.01 ms per frame, ~46 bytes read per row |
+| Startup + 4 painted frames (headless render) | **0.32 s** | includes the 0.15 s of Vulkan/wgpu setup |
 
-folio keeps the whole file mapped and never copies it (the RSS is the mapping's resident
-pages, not a heap copy); kate loads the file into its document buffer and builds an undo
-stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
+The same file opened in a window, measured the same way for both: launch, then poll `/proc`
+every 50 ms until the resident set has stopped growing (the file is loaded and the window is
+usable), and report the peak. Three runs each; the spread was ±0.2 s for folio and ±0.6 s for
+kate.
+
+| | folio | kate 25.12.3 |
+| --- | --- | --- |
+| Loaded and usable, from launch | **0.9 s** | 4.1 s |
+| Peak `VmRSS` | 533 MB | 1 318 MB |
+| Private heap (`RssAnon`) | **48 MB** | 1 136 MB |
+
+The two columns measure different things and that is the point:
+
+- **kate loads the file.** Its editor keeps the whole document decoded in its buffer, plus an
+  undo stack and syntax state, so a 400 MB log costs it **1.1 GB of private heap** and several
+  seconds of line splitting before the window is usable. Its RSS is mostly *its own* memory.
+- **folio never copies the file.** It maps it read-only and builds only an index (`u64` per
+  line: 25 MB for 3.1 M lines) plus a hit list. Everything else it shows is read straight out of
+  the mapping, a screenful at a time. The 533 MB `VmRSS` is mostly the mapping's *resident
+  pages* — shared page cache, reclaimable at any moment — not a heap copy. The **48 MB**
+  `RssAnon` is what folio actually allocated for itself; it is the index plus the frame's
+  scratch buffers, and nothing else grows with the file.
+- **Search is proportional to bytes scanned, not to the document.** 8 MiB per frame, so the
+  window stays responsive while a full scan runs: a hit list that fills the cap is done in
+  75 ms, a string that is not there is 136 ms for the whole 400 MB.
+- **Scrolling costs nothing extra.** The row height is uniform and the list is virtual: each
+  frame declares only the rows on screen (`list_window` + `ui.ListAt`). The 1 000-frame figure
+  is the cost of windowing the list and reading the visible lines — 10 ms total, so the work
+  per frame is far below a 16 ms frame budget at any scroll position in the file.
+
+Rough numbers for other sizes (same machine, same method):
+
+| File | Lines | Open + index |
+| --- | --- | --- |
+| 22 KB (`/tmp/sample.log`) | 200 | 0 ms |
+| 3 MB (`/tmp/mid.log`) | 23 216 | 1 ms |
+| 98 MB (`/tmp/1860_serial_capture.log`) | 1 320 486 | 32 ms |
+| 400 MB (`/tmp/big.log`) | 3 149 321 | 118 ms |
+
+The index is ~`lines * 8` bytes (25 MB for the 400 MB file) and is the only thing opening
+allocates; it is not loaded on demand. Selling points that fall out of this: a multi-GB log
+opens in about a second, stays at a flat private footprint, and never has to be copied even to
+edit — the copy-on-write edit buffer only appears the first time you type, and only for
+documents under `EDIT_LIMIT` (256 MiB).
 
 ## How it works
 
@@ -317,6 +358,8 @@ stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
   doc_tests.blood   data-layer tests (indexing, search, selection, editing, save)
   main.blood        UI layer: draw + messages, themes, fonts, shortcuts, CLI parsing
   ui_tests.blood    UI tests driven by a headless ui.Scene (draw, input, overlays)
+  bench_tests.blood timings for open/index/search/per-frame work (skipped unless
+                     FOLIO_BENCH=/path/to/log names a file)
   vendor/ui/        copy of the ui toolkit, patched with the Wayland toplevel move/resize
   vendor/…          the ui sibling packages it needs (abi, color, gpu, motion, ui.*)
 
@@ -331,7 +374,7 @@ stack, which is why it costs ~5x the time and ~2.5x the memory on a 400 MB file.
 Tests run without a window or GPU:
 
 ```sh
-blood test                                     # all 54
+blood test                                     # all 58
 blood test -k "straddles" --show-output        # one test
 ```
 

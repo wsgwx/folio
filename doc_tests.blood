@@ -301,6 +301,23 @@ test "a save round-trips through the filesystem" {
         // The temporary the save wrote beside the target is gone.
         let tmp: str = "${p}.blood-tmp"
         assert !(std.sys.Fs.exists(tmp) ?? true)
+        // Saving keeps the mode the file already had: the fresh temporary is born 0644, and a
+        // file the user narrowed to 0600 must not be widened back by the next save.
+        let mask: u32 = 0o7777u32
+        let st0: std.sys.CStat = std.sys.zero_stat()
+        assert std.os.lstat_code(p, mut st0) == 0
+        assert std.sys.stat_mode(st0).to_u32() & mask == 420u32
+        // Narrow the file to owner-only and save again: the mode must survive the rename.
+        let ofd = std.os.open(p, std.os.O_RDONLY, 0u32) ?? std.os.from_raw(-1)
+        let _ = try { std.os.fchmod(std.os.Fd.borrow(ofd).raw_fd(), 384u32)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+        std.os.close_quiet(move ofd)
+        folio.Doc.select_bytes(mut d, 0u64, 2u64)
+        assert folio.Doc.insert_text(mut d, "o")
+        assert folio.Doc.write_to(d, p)
+        let st1: std.sys.CStat = std.sys.zero_stat()
+        assert std.os.lstat_code(p, mut st1) == 0
+        assert std.sys.stat_mode(st1).to_u32() & mask == 384u32
+        assert (std.sys.Fs.read_text(p) ?? "?") == "oly"
         done(move d)
         let _ = (try std.os.remove_all(dir)).ok()
     }
@@ -390,5 +407,50 @@ test "a match selection inside one row copies just those columns, CJK included" 
     let b2 = folio.Doc.hit_offset_at(d, 0u64, 2u64)
     folio.Doc.select_hit_bytes(mut d, a2, b2)
     assert folio.Doc.hit_selected_text(d) == "行"
+    done(move d)
+}
+
+test "a new query drops the match panel's selection instead of lending it to the next result" {
+    let d = doc_of("line 0 ERROR\nline 1 plain\nline 2 ERROR\n")
+    folio.Doc.start_search(mut d, "ERROR", true)
+    while folio.Doc.search_step(mut d) {}
+    assert folio.Doc.hit_count(d) == 2u64
+    // Take the whole first hit row in the panel.
+    let (lo, hi) = folio.Doc.hit_line_bounds(d, 0u64)
+    folio.Doc.select_hit_bytes(mut d, lo, hi)
+    assert folio.Doc.hit_selected_text(d) == "line 0 ERROR"
+    // Search for something else: the old offsets now fall inside other rows, and the selection
+    // that named them must not survive to highlight or copy whatever lands there.
+    folio.Doc.start_search(mut d, "line", true)
+    while folio.Doc.search_step(mut d) {}
+    assert folio.Doc.hit_count(d) == 3u64
+    assert !folio.Doc.hit_has_selection(d)
+    assert !folio.Doc.hit_sel_cols(d, 0u64).0
+    assert folio.Doc.hit_selected_text(d) == ""
+    done(move d)
+}
+
+test "editing rescans the query, so the status line and hits agree with the new text" {
+    let d = doc_of("line 0 ERROR\nline 1 plain\n")
+    folio.Doc.start_search(mut d, "ERROR", true)
+    while folio.Doc.search_step(mut d) {}
+    assert folio.Doc.hit_count(d) == 1u64
+    // Select the hit row, then type: the bytes shift and the old offsets mean nothing.
+    let (lo, hi) = folio.Doc.hit_line_bounds(d, 0u64)
+    folio.Doc.select_hit_bytes(mut d, lo, hi)
+    folio.Doc.select_bytes(mut d, hi, hi)
+    // The newline splits the line in two, so the query now matches two rows.
+    assert folio.Doc.insert_text(mut d, "\nERROR again")
+    assert !folio.Doc.hit_has_selection(d)
+    // The rescan is incremental, like the first one: drain it.
+    while folio.Doc.search_step(mut d) {}
+    assert folio.Doc.hit_count(d) == 2u64
+    assert d.status == "3 行  |  ERROR  →  2 个匹配"
+    // Typing over the word takes the hit away again, and the status line follows.
+    folio.Doc.select_bytes(mut d, 7u64, 12u64)
+    assert folio.Doc.delete_back(mut d)
+    while folio.Doc.search_step(mut d) {}
+    assert folio.Doc.hit_count(d) == 1u64
+    assert d.status == "3 行  |  ERROR  →  1 个匹配"
     done(move d)
 }

@@ -36,7 +36,20 @@ First version that does the whole job: view a log, search it, and edit a small f
 - A narrow window trims the font readout and shrinks the menu buttons rather than drawing over
   the window controls.
 
+### Fixed
+
+- `--zoom` was parsed as a window size (`WxH`), so a bare `--zoom 16` was silently ignored and the
+  window always opened at the default 12.5 pt. It now parses a decimal point size, including the
+  default's own `12.5`.
+- Typing into a searched document cleared the hit list but left the status line showing the old
+  count, and left the match panel's byte selection in place so it lit up whatever rows the next
+  scan put at those offsets. An edit now rescans the current query (incrementally, one chunk per
+  frame) and drops the panel's selection.
+- A new query no longer inherits the previous query's match-panel selection.
+- `保存` now copies the original file's mode onto the temporary before renaming it into place, so
+  saving a 0600 file does not widen it back to 0644.
+
 ### Tests
 
-- 54 tests over the data layer and the UI, all headless: a real `ui.Scene` with a fake shell, no
+- 58 tests over the data layer and the UI, all headless: a real `ui.Scene` with a fake shell, no
   GPU and no window. `blood lint` reports 0 findings on the project's own files.

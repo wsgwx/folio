@@ -1920,7 +1920,7 @@ fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
 
 /// What the command line asked for: a log file, an optional starting query, and the
 /// window size in points (`0.0` means "use the default").
-struct Args {
+pub struct Args {
     path: str = ""
     query: str = ""
     w: f32 = 0.0
@@ -1973,9 +1973,45 @@ fn u64s_to_u64(s: str) -> u64 {
         i = i + 1u64
     }
     n
+    n
 }
 
-fn parse_args(args: Vec<str>) -> Args {
+/// `s` read as a point size: decimal digits with at most one `'.'`. Anything else, or an empty
+/// string, yields `0.0` so the caller keeps its default. `--zoom 12.5` is the default size, so it
+/// has to parse.
+fn parse_pt(s: str) -> f32 {
+    let b: [u8] = s
+    let n = b.len
+    if n == 0u64 { return 0.0 }
+    let whole: u64 = 0u64
+    let frac: u64 = 0u64
+    let scale: u64 = 1u64
+    let seen_dot: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if ch == '.' {
+            if seen_dot { return 0.0 }
+            seen_dot = true
+        } else if ch >= 48u8 && ch <= 57u8 {
+            let d = (ch - 48u8).to_u64()
+            if seen_dot {
+                // Three decimal places is more than a font size ever needs.
+                if scale >= 1000u64 { return 0.0 }
+                frac = frac * 10u64 + d
+                scale = scale * 10u64
+            } else {
+                whole = whole * 10u64 + d
+            }
+        } else {
+            return 0.0
+        }
+        i = i + 1u64
+    }
+    whole.to_f32() + frac.to_f32() / scale.to_f32()
+}
+
+pub fn parse_args(args: Vec<str>) -> Args {
     let out = Args {}
     let i: u64 = 0u64
     while i < args.len() {
@@ -1996,7 +2032,7 @@ fn parse_args(args: Vec<str>) -> Args {
             out.font = u64s_to_u64(args[i + 1u64])
             i = i + 2u64
         } else if a == "--zoom" && i + 1u64 < args.len() {
-            let (zw, _) = parse_size(args[i + 1u64])
+            let zw = parse_pt(args[i + 1u64])
             out.pt = if zw > 0.0 { zw } else { PT_DEFAULT }
             i = i + 2u64
         } else if a == "--lock" {

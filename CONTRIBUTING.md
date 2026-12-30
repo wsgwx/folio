@@ -20,7 +20,7 @@ the two files the language cares most about (`doc.blood`, `main.blood`).
 ```sh
 blood check                       # types, ownership, services
 blood lint                        # the project's own files must stay at 0 findings
-blood test                        # 54 tests, no GPU and no window needed
+blood test                        # 58 tests, no GPU and no window needed
 blood build folio.main -o ./folio
 ```
 

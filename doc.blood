@@ -179,7 +179,16 @@ pub fn Doc.line_text(d: Doc, r: u64, max_bytes: u64) -> str {
 }
 
 /// Clears the hit list and prepares to scan for `q` (an empty query clears only).
+///
+/// A different query means a different set of hit rows, so the match panel's byte selection is
+/// dropped with them: left in place it would address whatever row happens to sit at the same
+/// place in the next result, silently highlighting and copying text nobody selected.
 pub fn Doc.start_search(mut d: Doc, move q: str, starts_search: bool) -> bool {
+    if d.query != q {
+        d.h_anchor = std.u64.MAX
+        d.h_caret = std.u64.MAX
+        d.sel = std.u64.MAX
+    }
     d.query = q
     d.hits.clear()
     d.hit_truncated = false
@@ -633,8 +642,21 @@ pub fn Doc.caret_pos(d: Doc) -> (u64, u64) {
 fn Doc.reindex(mut d: Doc) {
     d.starts.clear()
     d.hits.clear()
+    // The bytes moved, so the panel's old byte offsets no longer name the rows they were dragged
+    // over: they would light up whatever text now sits at those offsets.
+    d.h_anchor = std.u64.MAX
+    d.h_caret = std.u64.MAX
+    d.sel = std.u64.MAX
     d.scanning = false
     Doc.index(mut d)
+    // Matches name line numbers, and editing renumbers lines, so the query is run again over the
+    // new text — one chunk at a time, exactly as it ran the first time. Without the query the
+    // status line would keep claiming hits that are no longer listed.
+    if d.query.len() > 0u64 && d.starts.len() > 0u64 {
+        let _ = Doc.start_search(mut d, d.query.clone(), true)
+    } else {
+        Doc.refresh_status(mut d)
+    }
 }
 
 /// Moves the document into an owned buffer on the first edit. A document larger than
@@ -811,6 +833,8 @@ pub fn Doc.write_to(d: Doc, path: str) -> bool needs { std.os.Libc } {
     tmp.push_str(path)
     tmp.push_str(".blood-tmp")
     let tmp_path = tmp.finish()
+    // 420u32 is 0644, the mode a fresh file gets. The target's own mode is copied back below, so
+    // saving a 0600 log or a 0755 script does not quietly widen or narrow its permissions.
     let fd = try { std.os.open(tmp_path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32)? } catch {
         std.os.Errno { .. } => return false
     }
@@ -818,6 +842,16 @@ pub fn Doc.write_to(d: Doc, path: str) -> bool needs { std.os.Libc } {
         std.os.close_quiet(move fd)
         let _ = try { std.os.unlink(tmp_path)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
         return false
+    }
+    // Give the temporary the mode the old file had, when there is one, before it takes its place.
+    // A file that is not there yet keeps 0644 from the `open` above. The stat is on the path, and
+    // the `fchmod` is on the open descriptor, so no lookup happens between the two.
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) == 0 {
+        let mode = std.sys.stat_mode(st).to_u32() & 0o7777u32
+        if mode > 0u32 {
+            let _ = try { std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), mode)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+        }
     }
     std.os.close_quiet(move fd)
     let ok = try { std.os.rename(tmp_path, path)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }

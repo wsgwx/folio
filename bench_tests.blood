@@ -1,0 +1,76 @@
+/// Timings for the data layer: open + index, a full search, and the per-frame work of the
+/// virtual list. Off by default so `blood test` never opens a 400 MB file; run it against a real
+/// log with `FOLIO_BENCH=/tmp/big.log blood test -k timing --show-output`.
+namespace folio.bench_tests
+
+priv fn out(s: str) -> () needs { std.os.Libc } { let _ = try { std.os.print(s)?; 1u64 } catch { std.os.Errno { .. } => 0u64 } }
+
+priv fn nun(n: u64) -> str {
+    let b: [u8; 24] = [0; 24]
+    let k = std.text.write_decimal(mut b, 0u64, n)
+    std.text.from_utf8_lossy(b[0u64..k])
+}
+
+test "timing over a large log" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.Clock.Live } {
+        // Skipped unless a file is named, so the ordinary test run is unaffected.
+        let want: Option<str> = std.sys.Env.var("FOLIO_BENCH")
+        let path: str = match want {
+            .Some(v) => v.clone()
+            .None => ""
+        }
+        if path.len() == 0u64 { assert true; return () }
+        let q: str = match std.sys.Env.var("FOLIO_BENCH_QUERY") {
+            .Some(v) => v.clone()
+            .None => "ERROR"
+        }
+
+        let t0 = std.perf.now_ns()
+        let d = folio.Doc.load(path)
+        let t1 = std.perf.now_ns()
+        let bytes = folio.Doc.byte_len(d)
+        let lines = folio.Doc.line_count(d)
+        out("bytes=${nun(bytes)} lines=${nun(lines)} open_ms=${nun((t1 - t0) / 1000000u64)}\n")
+        let r0: u64 = match std.perf.rss_bytes() {
+            .Some(v) => v
+            .None => 0u64
+        }
+        out("rss_open_mib=${nun(r0 / 1048576u64)} heap_open_mib=${nun(std.perf.heap_bytes() / 1048576u64)}\n")
+
+        let t2 = std.perf.now_ns()
+        let _ = folio.Doc.start_search(mut d, q.clone(), true)
+        while folio.Doc.search_step(mut d) {}
+        let t3 = std.perf.now_ns()
+        out("query=${q} hits=${nun(folio.Doc.hit_count(d))} search_ms=${nun((t3 - t2) / 1000000u64)}\n")
+
+        let rh: f32 = 12.5 * 1.36
+        let view: f32 = 600.0
+        let t4 = std.perf.now_ns()
+        let mut_frames: u64 = 0u64
+        let mut_f: f32 = 0.0
+        let mut_acc: u64 = 0u64
+        while mut_frames < 1000u64 {
+            let (first, end, _top) = folio.list_window(mut_f, lines, rh, view)
+            let mut_r = first
+            while mut_r < end {
+                mut_acc = mut_acc + folio.Doc.line_text(d, mut_r, 4096u64).len()
+                mut_r = mut_r + 1u64
+            }
+            mut_frames = mut_frames + 1u64
+            mut_f = mut_f + rh
+        }
+        let t5 = std.perf.now_ns()
+        out("frames=1000 frames_ms=${nun((t5 - t4) / 1000000u64)} bytes_read=${nun(mut_acc)}\n")
+        let r1: u64 = match std.perf.rss_bytes() {
+            .Some(v) => v
+            .None => 0u64
+        }
+        let pk: u64 = match std.perf.peak_rss_bytes() {
+            .Some(v) => v
+            .None => 0u64
+        }
+        out("rss_end_mib=${nun(r1 / 1048576u64)} peak_rss_mib=${nun(pk / 1048576u64)}\n")
+        assert true
+        let _ = folio.Doc.close(move d)
+    }
+}
