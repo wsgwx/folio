@@ -1010,10 +1010,20 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     let fallback = keep ?? f.selection
     let .Some(route) = w.pointer_field_route(id) else { return sync_field_eph(mut w, id, fallback) || canceled }
     if !(route.kind is .SingleLine) { return canceled }
-    let .Some(df) = w.pointer_displayed_field(route.target) else { return sync_field_eph(mut w, id, fallback) || canceled }
-    if route.text_rev != f.text_rev {
-        return sync_field_eph(mut w, id, fallback) || canceled
+    match field_ptr_offset(w, id, f, x) {
+        .Some(off) => sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled,
+        .None => sync_field_eph(mut w, id, fallback) || canceled
     }
+}
+
+/// The grapheme offset under window `x` inside single-line field `id`, or `.None` when the
+/// confirmed geometry cannot place it (no route, no displayed field, or a stale text revision).
+@budget(max_heap_allocs: 0)
+fn field_ptr_offset<Msg>(w: ui.Scene<Msg>, id: ui.Id, f: FieldBinding, x: f32) -> Option<u32> {
+    let .Some(route) = w.pointer_field_route(id) else { return .None }
+    if !(route.kind is .SingleLine) { return .None }
+    let .Some(df) = w.pointer_displayed_field(route.target) else { return .None }
+    if route.text_rev != f.text_rev { return .None }
     let tr = df.text_rect
     let base_x = (x - tr.x) - df.slide_dx
     let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
@@ -1021,15 +1031,32 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
         let line_w = if df.value_len == 0u32 { 0.0 } else { field_stops_width(rstops, route.first_stop, route.stop_count) }
         let local = base_x - field_align_offset(df.align, tr.w, line_w, df.wide_field)
         let off = if df.value_len == 0u32 { 0u32 } else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
-        return sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+        return .Some(off)
     }
-    let .Some(span) = current_span(w, id) else { return sync_field_eph(mut w, id, fallback) || canceled }
-    if span.1 != df.value_len { return sync_field_eph(mut w, id, fallback) || canceled }
+    let .Some(span) = current_span(w, id) else { return .None }
+    if span.1 != df.value_len { return .None }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let total = if span.1 == 0u32 { 0.0 } else { df.line_w }
     let local = base_x - field_align_offset(df.align, tr.w, total, df.wide_field)
-    let off = field_hit_clusters(bytes, span, local, total)
-    sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+    .Some(field_hit_clusters(bytes, span, local, total))
+}
+
+/// Extends a pointer drag held on single-line field `id`: the caret follows the pointer while the
+/// anchor stays where the press put it, so dragging over a field selects the text it crosses.
+@budget(max_heap_allocs: 0)
+fn extend_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32) -> bool {
+    let .Some(f) = current_field(w, id) else { return false }
+    if !(f.kind is .SingleLine) || f.read_only { return false }
+    let .Some(off) = field_ptr_offset(w, id, f, x) else { return false }
+    let anchor: u64 = match w.eph.selection {
+        .Some(sel) => if sel.field == id { sel.anchor.to_u64() } else { f.selection.anchor }
+        .None => match w.eph.caret {
+            .Some(c) => if c.field == id { c.at.to_u64() } else { f.selection.anchor }
+            .None => f.selection.anchor
+        }
+    }
+    if anchor == off.to_u64() { return w.eph.caret_to(id, off) }
+    w.eph.select(id, anchor.to_u32(), off)
 }
 
 @budget(max_heap_allocs: 0)

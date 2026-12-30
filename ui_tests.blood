@@ -867,7 +867,7 @@ test "a press then a hover move drags out a selection, and a plain hover selects
         assert d.caret == base2
         put_back(h, move d)
         // Now press inside the log list and move: the drag extends the selection.
-        let lst = w.rect_of(ui.key("root").child("main").child("log")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let lst = w.rect_of(ui.key("root").child("main").child("logwrap").child("log")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
         assert lst.w > 100.0
         let u0 = ui_state(uh)
         let cw = u0.cell_w
@@ -1109,6 +1109,96 @@ test "the divider drag resizes the match panel and clamps at both ends" {
     }
 }
 
+test "a press and drag on the scroll bar scrolls the log and a drag on the rows still selects" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let lst = w.rect_of(ui.key("root").child("main").child("logwrap").child("log")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert lst.w > 100.0
+        let u0 = ui_state(uh)
+        let cw = u0.cell_w
+        let gut = u0.gut_w
+        let sb_th = u0.sb_th
+        ui_put(uh, move u0)
+        // One hundred lines do not fit the view, so a bar is drawn.
+        assert sb_th > 0.0
+        // Press on the bare track below the thumb: the view jumps to that part of the file.
+        let bx = lst.x + lst.w - 4.0
+        w.input_with(mut app, ui.Input.Down { x: bx, y: lst.y + lst.h * 0.9 }, folio.draw, folio.on)
+        let d1 = inspect(h)
+        let jumped = d1.scroll
+        put_back(h, move d1)
+        assert jumped > 0.0
+        // Dragging the bar keeps scrolling without touching the selection.
+        let before = inspect(h)
+        let a0 = before.caret
+        let c0 = before.anchor
+        put_back(h, move before)
+        w.input_with(mut app, ui.Input.Move { x: bx, y: lst.y + lst.h * 0.4 }, folio.draw, folio.on)
+        let d2 = inspect(h)
+        let dragged = d2.scroll
+        assert dragged < jumped
+        assert d2.caret == a0 && d2.anchor == c0
+        put_back(h, move d2)
+        w.input_with(mut app, ui.Input.Up { x: bx, y: lst.y + lst.h * 0.4 }, folio.draw, folio.on)
+        let u1 = ui_state(uh)
+        assert !u1.sb_drag
+        ui_put(uh, move u1)
+        // A press on the rows away from the bar still starts a selection, not a scroll.
+        let d3 = inspect(h)
+        let s3 = d3.scroll
+        put_back(h, move d3)
+        let rx = lst.x + gut + 3.0 * cw
+        let ry = lst.y + 4.0
+        w.input_with(mut app, ui.Input.Down { x: rx, y: ry }, folio.draw, folio.on)
+        let u2 = ui_state(uh)
+        assert u2.dragging
+        assert !u2.sb_drag
+        ui_put(uh, move u2)
+        w.input_with(mut app, ui.Input.Move { x: rx + 5.0 * cw, y: ry }, folio.draw, folio.on)
+        w.input_with(mut app, ui.Input.Up { x: rx + 5.0 * cw, y: ry }, folio.draw, folio.on)
+        let d4 = inspect(h)
+        assert d4.anchor != d4.caret
+        assert d4.scroll == s3
+        put_back(h, move d4)
+        close_app(h, uh)
+    }
+}
+
+test "dragging inside the search field selects its text and backspace removes the range" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "hello world" }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let qid = ui.key("root").child("main").child("bar").child("q")
+        let r = w.rect_of(qid) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert r.w > 100.0
+        let y = r.y + r.h * 0.5
+        // Press at the left edge of the text and drag to the middle of "hello world": the caret
+        // follows the pointer while the anchor stays where the press put it.
+        w.input_with(mut app, ui.Input.Down { x: r.x + 2.0, y }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        w.input_with(mut app, ui.Input.Move { x: r.x + 45.0, y }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        w.input_with(mut app, ui.Input.Up { x: r.x + 45.0, y }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // Backspace deletes the selected range in one press: the word the drag covered is gone,
+        // the tail it did not reach is still there.
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Backspace }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d = inspect(h)
+        let q = d.query.clone()
+        put_back(h, move d)
+        assert q == " world"
+        close_app(h, uh)
+    }
+}
+
 /// A scratch tree for the open dialog's browser: two directories and a file.
 priv fn scratch_tree() -> str needs { std.os.Libc } {
     let root = "/tmp/folio_browser_test"
@@ -1234,4 +1324,24 @@ test "the command line parses a zoom size, a window size, a query and the panel 
     assert folio.parse_args(ztwo).pt == folio.PT_DEFAULT
     let zempty: Vec<str> = ["--zoom", ""]
     assert folio.parse_args(zempty).pt == folio.PT_DEFAULT
+}
+
+test "the scroll bar mirrors the scroll offset and a press turns back into it" {
+    // 20 rows of 16pt in a 160pt view: the content is 320pt, half of it visible, so the thumb
+    // covers half the track and the thumb's travel maps onto the 160pt the view can scroll.
+    let (ty, th) = folio.sb_thumb(0.0, 20u64, 16.0, 160.0, 152.0) ?? (0.0, 0.0)
+    assert th == 76.0
+    assert ty == 0.0
+    let (ty2, _) = folio.sb_thumb(80.0, 20u64, 16.0, 160.0, 152.0) ?? (0.0, 0.0)
+    assert ty2 == 38.0
+    // The bar is the inverse of the thumb: its own top reads back as the same scroll offset.
+    assert folio.sb_scroll_at(ty2, th, 152.0, 20u64, 16.0, 160.0) == 80.0
+    // A file that fits has no bar at all.
+    assert folio.sb_thumb(0.0, 5u64, 16.0, 160.0, 152.0) is .None
+    // The thumb never shrinks below the grab minimum, however long the file.
+    let (_, th3) = folio.sb_thumb(0.0, 1000000u64, 16.0, 160.0, 152.0) ?? (0.0, 0.0)
+    assert th3 == folio.SB_MIN_THUMB
+    // A track too short for the minimum still keeps the whole thumb inside it.
+    let (_, th4) = folio.sb_thumb(0.0, 1000000u64, 16.0, 160.0, 10.0) ?? (0.0, 0.0)
+    assert th4 == 10.0
 }

@@ -31,7 +31,7 @@ window needs. Nothing here is required to use folio; it is what you read before 
 Tests run without a window or GPU:
 
 ```sh
-blood test                                     # all 58
+blood test                                     # all 62
 blood test -k "straddles" --show-output        # one test
 ```
 
@@ -144,3 +144,26 @@ viewport and look gone.
   Wide/Fullwidth, Hangul, Kana, fullwidth forms and emoji to 2 columns, combining marks and
   zero-width joiners to 0. `doc.col_of` and the UI's `adv_cols` both use it, so a match mark
   under `处理完成` covers exactly the four glyphs it matched and nothing gets clipped.
+
+## Patches to the vendored toolkit
+
+`vendor/ui` is upstream `pkg/ui` plus what folio needs that the published package does not do.
+Each is small, labelled in the source, and listed here so an upstream rebase is mechanical:
+
+1. **Toplevel move/resize** (`linux/shell_linux.c`) — `blood_ui_toplevel_drag` asks the compositor
+   for an interactive move or edge resize. The whole window-handle scheme rests on it.
+2. **A fallback chain instead of one fallback face** (`linux/text_linux.c`, `linux/wgpu_linux.c`) —
+   upstream resolved a single fallback (`DejaVu Sans`, else `Noto Sans`, neither of which has CJK)
+   and tried it only for missing glyphs. `UiText.fallback` is now an ordered list (`FALLBACK_MAX`
+   entries: DejaVu Sans, Noto Sans CJK SC, Noto Color Emoji) and `Shaped.fb_ix` records which face
+   drew a glyph, so a Latin-only app face (DejaVu Sans Mono, Liberation Mono, …) still renders
+   Chinese labels. `ui_text_measure` (the width the layout measures, in `wgpu_linux.c`) walks the
+   same chain — without that a button sized for its own label got clipped, because the width came
+   from the fallback-less face while the glyphs came from the CJK one. The shape cache key covers
+   the whole chain, so a run shaped with one chain is never answered from another.
+3. **Drag-selection inside a single-line field** (`step.blood`, `slab/field.blood`) —
+   `ui.Input.Move` routed only to `eph.drag` (a `DragGrip`) and never extended a field's
+   selection, so the search box could not be dragged over and a range had to be deleted one
+   character at a time. `field_ptr_offset` factors the hit-test out of `place_field_hit`, and
+   `extend_field_hit` keeps the press's anchor while the caret follows the pointer. `step.blood`
+   calls it in `Input.Move` whenever a press is still held on a single-line field.

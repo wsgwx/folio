@@ -4330,7 +4330,15 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 if rel { w.hover_only_paint = false }
                 (hover_need.join(paint_if(rel)), .Done)
             } else {
-                (hover_need, .Done)
+                // A press held on a single-line field drags its selection: the caret follows the
+                // pointer while the anchor stays where the press put it.
+                let held = w.eph.press
+                if !held.is_none() {
+                    let ext = ui.engine.extend_field_hit(mut w, held, x)
+                    (hover_need.join(paint_if(ext)), .Done)
+                } else {
+                    (hover_need, .Done)
+                }
             }
         }
         ui.Input.Down { x, y } => {

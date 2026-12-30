@@ -28,7 +28,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC="$HOME/.local/blood-tools/bin/wgpu-clang"   # clang + wgpu-native for pkg/ui
 
 blood check                       # type/ownership check
-blood test                        # 58 tests, no GPU or window needed
+blood test                        # 62 tests, no GPU or window needed
 blood lint                        # 0 findings
 blood build folio.main -o ./folio
 
@@ -64,10 +64,11 @@ gtk-update-icon-cache -f -t "$ICON" 2>/dev/null || true
   对话框程序）。目录在前、文件在后，各自按名称排序，隐藏 `.` 开头的条目；`上级` 返回上一级，
   也可以在上方路径框直接输入路径。
 - **查看** — 虚拟列表，每帧只声明屏幕上的几十行，因此 300 万行的文件和 100 行的文件每帧开销
-  一样。行号右对齐画在左侧槽里。
+  一样。行号右对齐画在左侧槽里。右侧有竖直滚动条：滑块高度表示当前视口占全文的比例，点空白
+  轨道跳到该处，拖滑块连续滚动（滑块不占行宽，用 `pin_x` 贴右边画在列表之上）。
 - **搜索** — 对整个文件的原始字节搜索，按 8 MiB 一块、每帧推进一块，所以 400 MB 的文件在扫描
   期间窗口仍然可操作；命中 20 万行后停止并在面板标出 `(已达上限)`。`上一个` / `下一个` 跳转
-  匹配行。
+  匹配行。搜索框内可以拖选文本（按住拖动选中一段，一次 Backspace 删掉整段）。
 - **匹配面板** — 每个含查询的行一行（行号 + 该行文本）。点一行把日志滚到那一行并选中。面板有
   自己独立的字符级选区（与日志选区互不干扰，最后一次按下决定 `Ctrl+C` 取哪边）：拖选片段、
   双击选词、三击选整行；跨多行拖动只复制这些**命中行**，不会带上文件里夹在中间的非命中行。
@@ -81,7 +82,9 @@ gtk-update-icon-cache -f -t "$ICON" 2>/dev/null || true
   默认注册为显示字体，列宽按显示列计算（宽字符 2 列、组合符 0 列）。
 - **外观** — 六套主题（Midnight / Light / Nord / Gruvbox / Solarized / Monokai）与七种等宽
   字体（优先 CJK 可用的 Sarasa Mono SC、Noto Sans Mono CJK SC）；字号 8–28 pt，`Ctrl+=` /
-  `Ctrl+-` / `Ctrl+0` 或 Ctrl+滚轮调整，行高、行号槽、mark 与面板一并跟随。
+  `Ctrl+-` / `Ctrl+0` 或 Ctrl+滚轮调整，行高、行号槽、mark 与面板一并跟随。选定字体缺字时按字
+  回退到 DejaVu Sans → Noto Sans CJK SC → Noto Color Emoji，所以像 DejaVu Sans Mono 这种只带
+  拉丁字的字体也不会把中文显示成方块；布局测量用同一条回退链，按钮不会因宽度不足被截断。
 - **窗口** — GNOME/Wayland 不提供 `xdg-decoration`（无边框、无标题栏），所以应用自己画了把手：
   四条边各有 6 pt 的透明拖拽条（拉伸）、菜单栏空白处可拖动窗口、右上角 `−` `□` `✕` 分别是最小化、
   最大化/还原、关闭。这些动作都只是向合成器发出的请求。

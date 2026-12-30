@@ -33,6 +33,11 @@ priv const DIVIDER_H: f32 = 8.0
 priv const OPEN_ROWS: f32 = 9.0
 /// Gap between the line-number gutter and the line text.
 priv const GUT_GAP: f32 = 10.0
+/// The log's vertical scroll bar: a track inset from the list's right edge, the thumb inside it.
+/// `SB_W` is the grab strip (wide enough to hit), `SB_THUMB_W` the visible bar.
+priv const SB_W: f32 = 12.0
+priv const SB_THUMB_W: f32 = 6.0
+pub const SB_MIN_THUMB: f32 = 24.0
 /// Invisible grab strips along the window's right and bottom edges, for a self-resizing window
 /// whose compositor gives it no frame to drag (GNOME Wayland has no xdg-decoration server).
 priv const GRIP: f32 = 6.0
@@ -222,6 +227,18 @@ struct Ui {
     /// startup, because reading the environment needs a service the message handler does not hold.
     home: str = ""
     open_scroll: f32 = 0.0
+    /// True between a pointer press on the scroll bar and its release, so a drag scrolls.
+    /// True between a pointer press on the scroll bar and its release, so a drag scrolls.
+    sb_drag: bool = false
+    /// Where inside the thumb the press landed, so a drag keeps that distance instead of
+    /// snapping the thumb's top to the pointer.
+    sb_grab: f32 = 0.0
+    /// Top of the scroll bar's track, its height, and the thumb's top and height as drawn in the
+    /// last frame: a press converts `y` into a scroll offset through them.
+    sb_y: f32 = 0.0
+    sb_h: f32 = 0.0
+    sb_ty: f32 = 0.0
+    sb_th: f32 = 0.0
 }
 
 /// UI state: the handles of the boxed document and UI state, plus the window host handle used for
@@ -254,6 +271,13 @@ enum Msg {
     HitSelEnd
     /// The divider between the log and the match panel was dragged by `dy` points.
     HitGrow { dy: f32 }
+    /// A pointer press on the log's scroll bar at window `y`, with whether it landed on the thumb
+    /// (so a drag keeps its grab offset) or on the bare track (so the thumb centers there).
+    SbPress { y: f32, on_thumb: bool }
+    /// A pointer drag on the scroll bar: put the thumb's top at window `y` minus the grab offset.
+    SbDrag { y: f32 }
+    /// The pointer let go of the scroll bar.
+    SbEnd
     /// The directory browser in the open dialog: enter row `ix` (a directory descends, a file
     /// opens), or go back up to the parent.
     OpenPick { ix: u64 }
@@ -393,6 +417,42 @@ fn gutter_w(rows: u64, cw: f32) -> f32 {
         else if rows < 10000000u64 { 7u64 } else if rows < 100000000u64 { 8u64 }
         else { 9u64 }
     digits.to_f32() * cw + GUT_GAP * 2.0
+}
+
+/// The scroll bar's thumb as `(top, height)` in points against a track of `track_h` at the list's
+/// top: the whole content is `rows * rh` tall and the view shows `view_h` of it. A thumb is never
+/// shorter than `SB_MIN_THUMB` so it stays grabbable in a very long file; `.None` when there is
+/// nothing to scroll.
+pub fn sb_thumb(scroll: f32, rows: u64, rh: f32, view_h: f32, track_h: f32) -> Option<(f32, f32)> {
+    if rows == 0u64 || rh <= 0.0 || view_h <= 0.0 || track_h <= 0.0 { return .None }
+    let total = rows.to_f32() * rh
+    if total <= view_h { return .None }
+    let frac = view_h / total
+    let h0 = track_h * frac
+    let h = if h0 < SB_MIN_THUMB { if SB_MIN_THUMB > track_h { track_h } else { SB_MIN_THUMB } } else { h0 }
+    let most = total - view_h
+    let s = if most <= 0.0 { 0.0 } else if scroll < 0.0 { 0.0 } else if scroll > most { most } else { scroll }
+    let room = track_h - h
+    let top = if most <= 0.0 { 0.0 } else { room * (s / most) }
+    .Some((top, h))
+}
+
+/// The scroll offset that puts the thumb's top at `thumb_top` on a track of `track_h` with a thumb
+/// `thumb_h` tall: the inverse of `sb_thumb`, clamped to the scrollable range.
+pub fn sb_scroll_at(thumb_top: f32, thumb_h: f32, track_h: f32, rows: u64, rh: f32, view_h: f32) -> f32 {
+    if rows == 0u64 || rh <= 0.0 { return 0.0 }
+    let total = rows.to_f32() * rh
+    let most = total - view_h
+    if most <= 0.0 { return 0.0 }
+    let room = track_h - thumb_h
+    if room <= 0.0 { return 0.0 }
+    let r = if thumb_top < 0.0 { 0.0 } else if thumb_top > room { room } else { thumb_top }
+    clamp_scroll(most * (r / room), rows, rh, view_h)
+}
+
+/// True when local pointer `x` inside a list `list_w` wide sits on the scroll bar's grab strip.
+fn sb_hit(x: f32, list_w: f32) -> bool {
+    x >= list_w - SB_W - 1.0 && x <= list_w + 1.0
 }
 
 // ---------------------------------------------------------------- draw
@@ -732,6 +792,41 @@ fn log_col_at(x: f32, gut: f32, cw: f32) -> u64 {
     (rel / cw).to_i64().to_u64()
 }
 
+/// Paints the log's scroll bar into the open stack: a faint track down the right edge and a thumb
+/// whose height shows how much of the file the view covers. Nothing is drawn when the whole file
+/// already fits. The thumb's geometry is remembered in `u` so a press can tell where it grabbed.
+fn draw_scrollbar(mut v: ui.View<Msg>, d: Doc, mut u: Ui, p: Pal, rows: u64, rh: f32, list_h: f32) {
+    // The track is inset a point from the right edge of the list box and spans its full height.
+    let track_y = 2.0
+    let track_h = if list_h > 4.0 { list_h - 4.0 } else { 0.0 }
+    u.sb_y = track_y
+    u.sb_h = track_h
+    if rows == 0u64 || track_h <= 0.0 { u.sb_th = 0.0; return }
+    let total = rows.to_f32() * rh
+    if total <= list_h { u.sb_th = 0.0; return }
+    match sb_thumb(d.scroll, rows, rh, list_h, track_h) {
+        .Some(t) => {
+            let (ty, th) = t
+            u.sb_ty = ty
+            u.sb_th = th
+            // The track: a barely-there rail so the thumb reads as a scroll bar, not a rule.
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(0.0, track_y, SB_THUMB_W, track_h)
+                fill: c(p.border, 0.55)
+                radius: SB_THUMB_W / 2.0
+                pin_x: .End
+            })
+            // The thumb: brighter, and the accent while it is being dragged.
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(0.0, track_y + ty, SB_THUMB_W, th)
+                fill: c(if u.sb_drag { p.accent } else { p.subtle }, if u.sb_drag { 1.0 } else { 0.85 })
+                radius: SB_THUMB_W / 2.0
+                pin_x: .End
+            })
+        }
+        .None => { u.sb_th = 0.0 }
+    }
+}
 fn draw_log(mut v: ui.View<Msg>, d: Doc, mut u: Ui, p: Pal, font: ui.Font, num_font: ui.Font,
             cw: f32, list_w: f32, list_h: f32) {
     let rows = Doc.line_count(d)
@@ -756,6 +851,11 @@ fn draw_log(mut v: ui.View<Msg>, d: Doc, mut u: Ui, p: Pal, font: ui.Font, num_f
     u.cell_w = cw
     u.gut_w = gut
     let (c_line, c_col) = Doc.caret_pos(d)
+    // The list and the scroll bar sit over each other in one fixed-height stack: the bar gets a
+    // second stack declared after the list, so it draws on top of the list's opaque background
+    // without taking width away from the rows (it hugs the right edge through `pin_x`).
+    let wrap_st = v.style(ui.Style {})
+    let wrap = v.open_stack("logwrap", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: wrap_st })
     let gl = v.open_list("log", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: lst }, at)
     if rows > 0u64 {
         for r in first..end {
@@ -840,9 +940,21 @@ fn draw_log(mut v: ui.View<Msg>, d: Doc, mut u: Ui, p: Pal, font: ui.Font, num_f
         }
     }
     v.end(move gl)
+    // The bar's own stack, declared after the list so it paints over the list's background. It is
+    // the same fixed height and hugs the right edge through `pin_x`, so it costs the rows no width.
+    let sb_st = v.style(ui.Style {})
+    let sbs = v.open_stack("logsb", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: sb_st })
+    draw_scrollbar(mut v, d, mut u, p, rows, rh, list_h)
+    v.end(move sbs)
     v.on_input { move ev => match ev.kind {
         .Down { button, clicks } => {
-            if !(button is .Left) { .Pass } else {
+            if !(button is .Left) { .Pass } else if sb_hit(ev.x, list_w) && u.sb_th > 0.0 {
+                // A press on the bar scrolls instead of selecting: on the thumb it keeps where
+                // inside it the pointer landed, on the bare track the thumb centers there.
+                let rel = ev.y - u.sb_y
+                let on_thumb = rel >= u.sb_ty && rel < u.sb_ty + u.sb_th
+                .Send(Msg.SbPress { y: ev.y, on_thumb })
+            } else {
                 let line = log_line_at(ev.y, first, top, rh, rows, list_h)
                 let col = log_col_at(ev.x, gut, cw)
                 .Send(Msg.Sel { line, col, extend: ev.mods.shift, clicks })
@@ -851,13 +963,15 @@ fn draw_log(mut v: ui.View<Msg>, d: Doc, mut u: Ui, p: Pal, font: ui.Font, num_f
         // A hover move arrives on every pointer motion over the list, so only a move that
         // belongs to a press (`dragging`) extends the selection.
         .Move => {
-            if zoom_wheel(ev) || !u.dragging { .Pass } else {
+            if zoom_wheel(ev) { .Pass } else if u.sb_drag {
+                .Send(Msg.SbDrag { y: ev.y })
+            } else if !u.dragging { .Pass } else {
                 let line = log_line_at(ev.y, first, top, rh, rows, list_h)
                 let col = log_col_at(ev.x, gut, cw)
                 .Send(Msg.Sel { line, col, extend: true, clicks: 0u32 })
             }
         }
-        .Up { .. } => .Send(Msg.SelEnd),
+        .Up { .. } => if u.sb_drag { .Send(Msg.SbEnd) } else { .Send(Msg.SelEnd) },
         .Wheel { dy, .. } => if zoom_wheel(ev) { .Send(Msg.ZoomWheel { dy: 0.0 - dy }) } else { .Send(Msg.Wheel { dy }) }
         .Key { key, repeat } => {
             let _ = repeat
@@ -890,6 +1004,7 @@ fn draw_log(mut v: ui.View<Msg>, d: Doc, mut u: Ui, p: Pal, font: ui.Font, num_f
         .Cancel => .Send(Msg.SelEnd),
         _ => .Pass
     } }
+    v.end(move wrap)
 }
 
 fn draw_search(mut v: ui.View<Msg>, d: Doc, p: Pal, font: ui.Font) {
@@ -1516,6 +1631,24 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
         .Wheel { dy } => {
             d.scroll = clamp_scroll(d.scroll + dy, Doc.line_count(d), row_h(u.font_pt), d.vh)
         }
+        .SbPress { y, on_thumb } => {
+            u.sb_drag = true
+            let rh = row_h(u.font_pt)
+            let rows = Doc.line_count(d)
+            // A press on the thumb keeps where inside it the pointer landed; a press on the bare
+            // track centers the thumb there, so one click jumps to that part of the file.
+            let rel = y - u.sb_y
+            u.sb_grab = if on_thumb { rel - u.sb_ty } else { u.sb_th / 2.0 }
+            d.scroll = sb_scroll_at(rel - u.sb_grab, u.sb_th, u.sb_h, rows, rh, d.vh)
+        }
+        .SbDrag { y } => {
+            if u.sb_drag {
+                let rh = row_h(u.font_pt)
+                let rows = Doc.line_count(d)
+                d.scroll = sb_scroll_at((y - u.sb_y) - u.sb_grab, u.sb_th, u.sb_h, rows, rh, d.vh)
+            }
+        }
+        .SbEnd => { u.sb_drag = false }
         .HitWheel { dy } => {
             d.hit_scroll = clamp_scroll(d.hit_scroll + dy, Doc.hit_count(d), row_h(u.font_pt), d.hit_vh)
         }

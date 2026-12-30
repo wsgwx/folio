@@ -22,7 +22,7 @@ window handles exist.
 ```sh
 blood check                       # types, ownership, services
 blood lint                        # the project's own files must stay at 0 findings
-blood test                        # 58 tests, no GPU and no window needed
+blood test                        # 62 tests, no GPU and no window needed
 blood build folio.main -o ./folio
 ```
 
