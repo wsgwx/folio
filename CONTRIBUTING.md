@@ -13,7 +13,9 @@ export BLOOD_CC="$HOME/.local/blood-tools/bin/wgpu-clang"   # clang + wgpu-nativ
 ```
 
 Read [AGENTS.md](AGENTS.md) first — it is what a coding agent gets, and it names the commands and
-the two files the language cares most about (`doc.blood`, `main.blood`).
+the two files the language cares most about (`doc.blood`, `main.blood`). Then
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the two layers fit together and why the
+window handles exist.
 
 ## The loop
 
