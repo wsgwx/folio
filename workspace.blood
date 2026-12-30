@@ -1,7 +1,10 @@
 /// The folio workspace: the app plus a vendored copy of the `ui` toolkit and its sibling
-/// packages. The copy differs from the lockstep v0.0.25 packages only by the two Wayland
-/// requests (`xdg_toplevel_move` / `xdg_toplevel_resize`) that a drag on the window grip needs,
-/// which the published package does not expose.
+/// packages. The copy differs from the lockstep v0.0.25 packages only by the window-manager
+/// requests it exports that the published package does not: `xdg_toplevel_move` /
+/// `xdg_toplevel_resize` (a drag on a window grip or the menu bar) and `xdg_toplevel_set_minimized`
+/// / `set_maximized` / `unset_maximized` (the title bar's window buttons), plus the EWMH
+/// equivalents for X11. A client cannot iconify or maximize itself, so those requests are the
+/// only way to get the actions where the compositor draws no frame of its own.
 Workspace {
     members: [".", "vendor/abi", "vendor/color", "vendor/gpu", "vendor/motion", "vendor/ui.authority", "vendor/ui.doc", "vendor/ui.handoff", "vendor/ui.render_plan", "vendor/ui.tokens", "vendor/ui"]
 }

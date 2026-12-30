@@ -1211,6 +1211,9 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->net_state = intern(s->xcb, "_NET_WM_STATE");
     s->net_full = intern(s->xcb, "_NET_WM_STATE_FULLSCREEN");
     s->net_above = intern(s->xcb, "_NET_WM_STATE_ABOVE");
+    s->net_max_v = intern(s->xcb, "_NET_WM_STATE_MAXIMIZED_VERT");
+    s->net_max_h = intern(s->xcb, "_NET_WM_STATE_MAXIMIZED_HORZ");
+    s->wm_change_state = intern(s->xcb, "WM_CHANGE_STATE");
     s->net_workarea = intern(s->xcb, "_NET_WORKAREA");
     X11ClipState *cs = x11_clip_acquire(s);
     if (cs) {
@@ -1716,6 +1719,47 @@ UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s) {
     xcb_flush(s->xcb);
     s->fullscreen = !s->fullscreen;
     return 1;
+}
+
+// Iconify the window. ICCCM has no request of its own: a WM_CHANGE_STATE client message with
+// IconicState (3) sent to the root is what a taskbar's minimize button sends.
+UI_LINUX_INTERNAL uint64_t x11_minimize(LinuxShell *s) {
+    if (!s->xcb || !s->xwin) return 0u;
+    xcb_client_message_event_t cm;
+    memset(&cm, 0, sizeof(cm));
+    cm.response_type = XCB_CLIENT_MESSAGE;
+    cm.format = 32;
+    cm.window = s->xwin;
+    cm.type = s->wm_protocols;
+    cm.data.data32[0] = s->wm_change_state;
+    cm.data.data32[1] = 3u; // IconicState
+    xcb_send_event(s->xcb, 0, s->xroot,
+                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                   (const char *)&cm);
+    xcb_flush(s->xcb);
+    return 1u;
+}
+
+// Maximize / restore through the EWMH _NET_WM_STATE property (both directions of the state at once,
+// which is what a double click on the title bar sends).
+UI_LINUX_INTERNAL uint64_t x11_toggle_maximized(LinuxShell *s) {
+    if (!s->xcb || s->net_state == XCB_ATOM_NONE || s->net_max_v == XCB_ATOM_NONE) return 0u;
+    xcb_client_message_event_t cm;
+    memset(&cm, 0, sizeof(cm));
+    cm.response_type = XCB_CLIENT_MESSAGE;
+    cm.format = 32;
+    cm.window = s->xwin;
+    cm.type = s->net_state;
+    cm.data.data32[0] = 2u; // _NET_WM_STATE_TOGGLE
+    cm.data.data32[1] = s->net_max_v;
+    cm.data.data32[2] = s->net_max_h;
+    cm.data.data32[3] = 1u;
+    xcb_send_event(s->xcb, 0, s->xroot,
+                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                   (const char *)&cm);
+    xcb_flush(s->xcb);
+    s->maximized = !s->maximized;
+    return 1u;
 }
 
 // Core X11 "cursor" font glyph indices (<X11/cursorfont.h> XC_*; mask is glyph + 1),

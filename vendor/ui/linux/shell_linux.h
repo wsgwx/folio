@@ -107,6 +107,7 @@ typedef struct LinuxShell {
     float         min_w_pt;
     float         min_h_pt;
     bool          fullscreen; // as last asked for; a hidden Wayland window comes back this way
+    bool          maximized;  // as last asked for; replayed when a hidden Wayland window returns
     bool          animating;
     atomic_bool   dead;
     bool          focused;
@@ -187,6 +188,8 @@ typedef struct LinuxShell {
     int32_t               pending_w, pending_h;
     bool                  pending_full;
     bool                  acked_full; // the last acked configure was fullscreen
+    bool                  pending_max;
+    bool                  acked_max;  // the last acked configure was maximized
     double                ptr_x, ptr_y;
     bool                  axis_fine;
 
@@ -210,6 +213,8 @@ typedef struct LinuxShell {
     bool              x11_positioned;
     uint16_t          xscr_w, xscr_h;
     xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
+    xcb_atom_t        net_max_v, net_max_h; // _NET_WM_STATE_MAXIMIZED_{VERT,HORZ}
+    xcb_atom_t        wm_change_state;      // WM_CHANGE_STATE, for minimizing
     uint32_t          x11_last_rel_time;
     uint8_t           x11_last_rel_detail;
     bool              x11_has_rel;
@@ -329,6 +334,10 @@ UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
+// Asks the compositor to iconify the window / to maximize or restore it. Both are client
+// requests with no reply of their own: the compositor answers with a configure.
+UI_LINUX_INTERNAL uint64_t wayland_minimize(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t wayland_toggle_maximized(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
 // Asks the compositor to start an interactive move (edge 0) or resize (edge `edges`, an
@@ -352,6 +361,8 @@ UI_LINUX_INTERNAL void     x11_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t x11_minimize(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t x11_toggle_maximized(LinuxShell *s);
 UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind);
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);

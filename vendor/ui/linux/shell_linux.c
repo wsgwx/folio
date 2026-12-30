@@ -707,6 +707,20 @@ static uint64_t toggle_fullscreen(LinuxShell *s) {
     return 0;
 }
 
+static uint64_t minimize_window(LinuxShell *s) {
+    if (s->is_panel) return 0;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_minimize(s);
+    if (s->kind == UI_SURFACE_XCB) return x11_minimize(s);
+    return 0;
+}
+
+static uint64_t toggle_maximized(LinuxShell *s) {
+    if (s->is_panel) return 0;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_toggle_maximized(s);
+    if (s->kind == UI_SURFACE_XCB) return x11_toggle_maximized(s);
+    return 0;
+}
+
 static bool linux_cmdline_arg_complete(const char *buf, size_t n, size_t cap, const char *arg) {
     if (n + 1u < cap) return true;
     if (!buf || !arg || arg < buf) return false;
@@ -1761,6 +1775,16 @@ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
     return s ? toggle_fullscreen(s) : 0;
 }
 
+uint64_t blood_linux_minimize(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s ? minimize_window(s) : 0;
+}
+
+uint64_t blood_linux_toggle_maximized(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s ? toggle_maximized(s) : 0;
+}
+
 uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || face > 255u) return 0;
@@ -2108,6 +2132,8 @@ uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_
 }
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t host) { return blood_linux_toggle_fullscreen(host); }
+uint64_t blood_ui_minimize(uint64_t host) { return blood_linux_minimize(host); }
+uint64_t blood_ui_toggle_maximized(uint64_t host) { return blood_linux_toggle_maximized(host); }
 // Starts the compositor's own interactive move (edges == 0) or resize (an
 // xdg_toplevel_resize_edge bitmask) on the pointer press that is being held. Only Wayland needs
 // it: X11 windows have a window-manager frame the pointer can grab instead.
@@ -2509,6 +2535,18 @@ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
     return 0;
 }
 
+uint64_t blood_linux_minimize(uint64_t host) {
+    (void)host;
+    errno = ENOSYS;
+    return 0;
+}
+
+uint64_t blood_linux_toggle_maximized(uint64_t host) {
+    (void)host;
+    errno = ENOSYS;
+    return 0;
+}
+
 uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     (void)host; (void)face; (void)spec; (void)spec_len; (void)weight;
     errno = ENOSYS;
@@ -2591,6 +2629,8 @@ uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_
     (void)host; (void)rects; (void)rects_len; (void)blocking_len; errno = ENOSYS; return 0uLL;
 }
 uint64_t blood_ui_toggle_fullscreen(uint64_t host) { return blood_linux_toggle_fullscreen(host); }
+uint64_t blood_ui_minimize(uint64_t host) { return blood_linux_minimize(host); }
+uint64_t blood_ui_toggle_maximized(uint64_t host) { return blood_linux_toggle_maximized(host); }
 uint64_t blood_ui_toplevel_drag(uint64_t host, uint32_t edges) {
     (void)host; (void)edges; errno = ENOSYS; return 0uLL;
 }

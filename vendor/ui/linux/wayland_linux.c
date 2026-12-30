@@ -870,9 +870,11 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     s->pending_w = w;
     s->pending_h = h;
     s->pending_full = false;
+    s->pending_max = false;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
+        else if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->pending_max = true;
     }
 }
 static void top_close(void *d, struct xdg_toplevel *t) {
@@ -891,6 +893,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     xdg_surface_ack_configure(xs, ser);
     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
+    if (s->acked_max != s->pending_max) s->maximized = s->acked_max = s->pending_max;
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
@@ -1137,6 +1140,8 @@ static void destroy_toplevel(LinuxShell *s) {
     s->pending_h = 0;
     s->pending_full = false;
     s->acked_full = false;
+    s->pending_max = false;
+    s->acked_max = false;
 }
 
 // Gives the surface its xdg-shell window; the caller commits. On false, destroy_toplevel cleans up.
@@ -1151,6 +1156,7 @@ static bool create_toplevel(LinuxShell *s, const char *app_id) {
     xdg_toplevel_set_app_id(s->xdg_top, app_id);
     toplevel_min_size(s);
     if (s->fullscreen) xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
+    else if (s->maximized) xdg_toplevel_set_maximized(s->xdg_top);
     if (s->deco_mgr) {
         s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
         if (s->deco) {
@@ -1443,6 +1449,27 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
     if (s->fullscreen) xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
     else xdg_toplevel_unset_fullscreen(s->xdg_top);
     wl_display_flush(s->wl_dpy);
+    return 1;
+}
+
+// Iconify the window. The compositor keeps the surface; there is no matching "restore" request, so
+// the window comes back the way the user asks for it (dash, alt-tab, a second launch).
+UI_LINUX_INTERNAL uint64_t wayland_minimize(LinuxShell *s) {
+    if (s->dead || !s->xdg_top) return 0;
+    xdg_toplevel_set_minimized(s->xdg_top);
+    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
+    return 1;
+}
+
+// Maximize / restore. The state is replayed when a hidden window's toplevel is recreated, the
+// same way fullscreen is.
+UI_LINUX_INTERNAL uint64_t wayland_toggle_maximized(LinuxShell *s) {
+    if (s->dead || !s->xdg_base) return 0;
+    s->maximized = s->xdg_top ? !s->acked_max : !s->maximized;
+    if (!s->xdg_top) return 1;
+    if (s->maximized) xdg_toplevel_set_maximized(s->xdg_top);
+    else xdg_toplevel_unset_maximized(s->xdg_top);
+    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
     return 1;
 }
 

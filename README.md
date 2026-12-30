@@ -51,8 +51,11 @@ The layout is kate-like, top to bottom: **menu bar**, **log view**, **search fie
   (复制, 粘贴, 剪切, 全选, 撤销, 重做, 复制全部匹配, 清除选区), `视图` (放大, 缩小, 重置缩放,
   下一个主题, 全屏), `设置` (主题, 字体, 字号), `帮助` (关于 / 快捷键). Each menu drops a card over the window; a
   scrim dims everything behind it and clicking the scrim or pressing `Esc` closes it. The menu
-  that is open keeps the accent colour, and the right end of the bar shows the current font
-  plus the 全屏 / 还原 toggle.
+  that is open keeps the accent colour. The right end of the bar shows the current font and
+  the three window controls: **minimize** (`−`), **maximize / restore** (`□`) and **close**
+  (`✕`, red on hover). Every one of them is only a request to the window manager or compositor
+  — a Wayland client cannot iconify or maximize itself, and GNOME draws no frame of its own
+  (`xdg-decoration` is absent), so these buttons are the only way to get those actions.
 - **Log view**: virtualized line list. Each frame declares only the rows that are on screen
   (plus two of slack), so a 3-million-line file costs the same per frame as a 100-line one.
   Line numbers are drawn in a right-aligned gutter sized to the largest line number.
@@ -113,10 +116,11 @@ The layout is kate-like, top to bottom: **menu bar**, **log view**, **search fie
 | Ctrl + Wheel | Zoom in / out. |
 | Drag any window edge | Resize the window. |
 | Drag the empty menu bar | Move the window. |
+| `−` / `□` / `✕` at the top right | Minimize / maximize-restore / close. |
 | Drag / Shift+click | Select any character range. |
 | Double / triple click | Select the word / the whole line. |
 
-`F11` (or the 全屏 button at the top right) toggles full screen. Leaving full screen asks for
+`F11`, or 视图 → 全屏, toggles full screen. Leaving full screen asks for
 the pre-full-screen window size back: a Wayland compositor answers `unset_fullscreen` with
 `configure(0, 0)`, i.e. "pick your own size", which the toolkit shell leaves alone, so without
 the explicit `set_logical_size` the window would keep the full-screen viewport and look gone.

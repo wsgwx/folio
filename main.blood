@@ -15,6 +15,8 @@ priv const ROOT_PAD: f32 = 8.0
 priv const GAP: f32 = 6.0
 priv const MENU_H: f32 = 30.0
 priv const MENU_W: f32 = 72.0
+/// A window-control button on the right end of the bar (iconify / maximize / close).
+priv const WIN_BTN_W: f32 = 30.0
 priv const SEARCH_H: f32 = 34.0
 priv const STATUS_H: f32 = 18.0
 priv const HDR_H: f32 = 18.0
@@ -230,6 +232,9 @@ enum Msg {
     Quit
     /// The Fullscreen button or F11: toggle full screen.
     ToggleFullscreen
+    /// Iconify the window, or toggle it between maximized and its former size.
+    Minimize
+    Maximize
     /// Open (or close, when it is already open) the drop-down of menu `ix`.
     Menu { ix: u64 }
     /// Close whatever overlay is showing.
@@ -512,8 +517,34 @@ fn draw_menubar(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     })
     let qst = v.style(ui.Style { color: .Some(c(p.muted, 1.0)), font, skip_text_measure: true })
     v.text_box("barq", query_summary(u, p), ui.Sizing.Hug, ui.Sizing.Fill, qst)
-    let fs_label = if u.fs { "还原" } else { "全屏" }
-    v.button_box("fsbtn", fs_label, ui.Sizing.Fixed { pt: MENU_W }, ui.Sizing.Fill, bst, Msg.ToggleFullscreen)
+    // The three window buttons, the way a title bar has them: iconify, maximize/restore, close.
+    // They ask the compositor to do the work (a client cannot iconify or maximize itself), which
+    // is the only way where the compositor draws no frame of its own.
+    // A hair larger than the bar's own text: the glyphs are line art and read better that way.
+    let icon_font = ui.Font.sized(u.font_pt + 1.5, log_face(u))
+    let wbst = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        hover_bg: .Some(c(p.border, 1.0))
+        pressed_bg: .Some(c(p.accent, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(0.0, 3.0)
+        color: .Some(c(p.text, 1.0))
+        font: icon_font
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c(p.surface, 1.0))
+        hover_bg: .Some(c(0xd03a3au32, 1.0))
+        pressed_bg: .Some(c(0xff5555u32, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(0.0, 3.0)
+        color: .Some(c(p.text, 1.0))
+        font: icon_font
+    })
+    // A little air between the font readout and the window buttons.
+    v.spacer("win_gap", ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fill)
+    v.button_box("w_min", "−", ui.Sizing.Fixed { pt: WIN_BTN_W }, ui.Sizing.Fill, wbst, Msg.Minimize)
+    v.button_box("w_max", "□", ui.Sizing.Fixed { pt: WIN_BTN_W }, ui.Sizing.Fill, wbst, Msg.Maximize)
+    v.button_box("w_close", "✕", ui.Sizing.Fixed { pt: WIN_BTN_W }, ui.Sizing.Fill, close_st, Msg.Quit)
     v.end(move row)
 }
 
@@ -1334,6 +1365,8 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             }
         }
         .Quit => { cmds.quit() }
+        .Minimize => { let _ = ui.WindowHost.minimize(host) }
+        .Maximize => { let _ = ui.WindowHost.toggle_maximized(host) }
         .ToggleFullscreen => {
             if u.fs {
                 u.fs = false

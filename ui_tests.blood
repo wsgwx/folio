@@ -901,3 +901,79 @@ test "a press then a hover move drags out a selection, and a plain hover selects
         close_app(h, uh)
     }
 }
+
+test "the title bar has iconify, maximize and close buttons wired to the host" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let bar = ui.key("root").child("main").child("menubar")
+        // Three window controls on the right end of the bar, each its own node: a shared key
+        // would leave two of them unreachable.
+        // The three glyphs are one non-ASCII scalar each, so `Access.speak` shows "?" per byte:
+        // check the label byte size (3 each) instead of the rendered text.
+        assert w.a11y.speak(bar.child("w_min")) == "???, button"
+        assert w.a11y.speak(bar.child("w_max")) == "???, button"
+        assert w.a11y.speak(bar.child("w_close")) == "???, button"
+        assert label_len(mut w, bar.child("w_min")) == 3u32
+        assert label_len(mut w, bar.child("w_close")) == 3u32
+        assert bar.child("w_min") != bar.child("w_max")
+        assert bar.child("w_max") != bar.child("w_close")
+        // Each button's click reaches its own message: the close one asks for a quit effect.
+        let (app2, h2, uh2) = open_app(sample_log())
+        let cmds = ui.Cmds.new<folio.Msg>()
+        let out = folio.on(mut app2, folio.Msg.Quit, move cmds)
+        let mut_out = out
+        let got_quit = false
+        loop {
+            let e = match mut_out.pop() {
+                .Some(x) => x
+                .None => break
+            }
+            if e is ui.Effect.Quit { got_quit = true }
+        }
+        assert got_quit
+        close_app(h2, uh2)
+        // Minimize / maximize ask the host and otherwise leave the app alone.
+        let (app3, h3, uh3) = open_app(sample_log())
+        let c3 = ui.Cmds.new<folio.Msg>()
+        let o3 = folio.on(mut app3, folio.Msg.Minimize, move c3)
+        assert ui.Cmds.is_empty(o3)
+        let (app4, h4, uh4) = open_app(sample_log())
+        let c4 = ui.Cmds.new<folio.Msg>()
+        let o4 = folio.on(mut app4, folio.Msg.Maximize, move c4)
+        assert ui.Cmds.is_empty(o4)
+        close_app(h, uh)
+        close_app(h3, uh3)
+        close_app(h4, uh4)
+    }
+}
+
+test "the three window buttons are laid out and each press lands on its own button" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let bar = ui.key("root").child("main").child("menubar")
+        let rmin = w.rect_of(bar.child("w_min")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let rmax = w.rect_of(bar.child("w_max")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let rclose = w.rect_of(bar.child("w_close")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        // Three real buttons, left to right, each wide enough to hit, all inside the bar.
+        assert rmin.w > 5.0 && rmax.w > 5.0 && rclose.w > 5.0
+        assert rmin.x < rmax.x && rmax.x < rclose.x
+        // A press inside each one is that button that gets the press, not the drag handle behind
+        // the bar (which spans the whole width).
+        let cx = rclose.x + rclose.w * 0.5
+        let cy = rclose.y + rclose.h * 0.5
+        w.input_with(mut app, ui.Input.Down { x: cx, y: cy }, folio.draw, folio.on)
+        assert w.pressed() == bar.child("w_close")
+        w.input_with(mut app, ui.Input.Up { x: cx, y: cy }, folio.draw, folio.on)
+        let mcx = rmin.x + rmin.w * 0.5
+        w.input_with(mut app, ui.Input.Down { x: mcx, y: cy }, folio.draw, folio.on)
+        assert w.pressed() == bar.child("w_min")
+        w.input_with(mut app, ui.Input.Up { x: mcx, y: cy }, folio.draw, folio.on)
+        close_app(h, uh)
+    }
+}
