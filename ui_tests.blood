@@ -67,8 +67,9 @@ test "a fresh document draws one row per visible line and no hit rows" {
         let d = inspect(h)
         assert folio.Doc.line_count(d) == 100u64
         assert folio.Doc.hit_count(d) == 0u64
-        // 400pt tall: root pad (2*8) + 4 gaps (24) + menu 30 + search 34 + status 18 + panel 104.
-        assert d.vh == 174.0
+        // 400pt tall: root pad (2*8) + 5 gaps (30) + menu 30 + search 34 + divider 8 + status 18
+        // + the match panel's 104.
+        assert d.vh == 160.0
         put_back(h, move d)
         assert w.slab.v.decl.len() > 0u64
         close_app(h, uh)
@@ -107,11 +108,11 @@ test "the wheel scrolls the log and the panel independently, and both clamp" {
         assert d.hit_scroll == 0.0
         put_back(h, move d)
 
-        // 100 rows of 17pt in a 174pt view: the last scroll is 1700 - 174.
+        // 100 rows of 17pt in a 160pt view: the last scroll is 1700 - 160.
         ui.dispatch_with(mut w, mut app, folio.Msg.Wheel { dy: 99999.0 }, folio.draw, folio.on)
         let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d2 = inspect(h)
-        assert d2.scroll == 1526.0
+        assert d2.scroll == 1540.0
         put_back(h, move d2)
 
         ui.dispatch_with(mut w, mut app, folio.Msg.Wheel { dy: 0.0 - 99999.0 }, folio.draw, folio.on)
@@ -234,8 +235,8 @@ test "home and end jump to the two ends of the document" {
         ui.dispatch_with(mut w, mut app, folio.Msg.Edge { end: true }, folio.draw, folio.on)
         let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
-        // 100 rows of 17pt in a 174pt view: the last useful scroll is 1700 - 174.
-        assert d.scroll == 1526.0
+        // 100 rows of 17pt in a 160pt view: the last useful scroll is 1700 - 160.
+        assert d.scroll == 1540.0
         put_back(h, move d)
         ui.dispatch_with(mut w, mut app, folio.Msg.Edge { end: false }, folio.draw, folio.on)
         let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
@@ -541,14 +542,15 @@ test "the lists reflow when the window is resized" {
         let w = scene()
         let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d = inspect(h)
-        assert d.vh == 174.0
+        assert d.vh == 160.0
         put_back(h, move d)
 
         w.input_with(mut app, ui.Input.Resize { width: 1000.0, height: 700.0 }, folio.draw, folio.on)
         let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
         let d2 = inspect(h)
-        // Same chrome as before, 300pt taller, so the log list and the panel grow together.
-        assert d2.vh == 396.0
+        // Same chrome as before, 300pt taller, so the log list and the panel grow together. The
+        // panel is capped at 220pt, so the log takes the rest: 160 + 300 - 70 = 390.
+        assert d2.vh == 382.0
         assert d2.hit_vh > 150.0
         put_back(h, move d2)
         close_app(h, uh)
@@ -1019,6 +1021,169 @@ test "the full font readout still shows when the bar has room" {
         assert mf.w == 72.0
         assert q.w > 100.0
         assert q.x + q.w <= rmin.x + 0.5
+        close_app(h, uh)
+    }
+}
+
+test "the match panel selects its own text and copies only that range" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "ERROR" }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // Drag across hit 0's row from column 7 to column 12 (the word "ERROR" sits there on
+        // line 0: "line 0 ERROR something").
+        ui.dispatch_with(mut w, mut app,
+            folio.Msg.HitSel { hit: 0u64, col: 7u64, extend: false, clicks: 1u32 }, folio.draw, folio.on)
+        ui.dispatch_with(mut w, mut app,
+            folio.Msg.HitSel { hit: 0u64, col: 12u64, extend: true, clicks: 0u32 }, folio.draw, folio.on)
+        let d = inspect(h)
+        assert folio.Doc.hit_has_selection(d)
+        assert folio.Doc.hit_selected_text(d) == "ERROR"
+        // The log view's own selection is left untouched, so the two never fight.
+        assert !folio.Doc.has_selection(d)
+        put_back(h, move d)
+        let uh_state = ui_state(uh)
+        assert uh_state.focus_panel == 1u64
+        ui_put(uh, move uh_state)
+        close_app(h, uh)
+    }
+}
+
+test "copy in the match panel takes its selection, else the whole hit list" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "ERROR" }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // A double click in the panel takes the word under the pointer.
+        ui.dispatch_with(mut w, mut app,
+            folio.Msg.HitSel { hit: 2u64, col: 8u64, extend: false, clicks: 2u32 }, folio.draw, folio.on)
+        let d = inspect(h)
+        assert folio.Doc.hit_selected_text(d) == "ERROR"
+        put_back(h, move d)
+        ui.dispatch_with(mut w, mut app, folio.Msg.Copy, folio.draw, folio.on)
+        // Copy prefers the panel's selection while the panel holds the focus.
+        ui.dispatch_with(mut w, mut app, folio.Msg.Query { text: "" }, folio.draw, folio.on)
+        let d2 = inspect(h)
+        assert folio.Doc.hit_count(d2) == 0u64
+        put_back(h, move d2)
+        close_app(h, uh)
+    }
+}
+
+test "the divider drag resizes the match panel and clamps at both ends" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d0 = inspect(h)
+        let base_vh = d0.vh
+        put_back(h, move d0)
+        // Dragging the divider up 60pt gives the panel 60 more points and the log 60 fewer.
+        ui.dispatch_with(mut w, mut app, folio.Msg.HitGrow { dy: 0.0 }, folio.draw, folio.on)
+        ui.dispatch_with(mut w, mut app, folio.Msg.HitGrow { dy: 0.0 - 60.0 }, folio.draw, folio.on)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let d1 = inspect(h)
+        assert d1.vh == base_vh - 60.0
+        put_back(h, move d1)
+        let u1 = ui_state(uh)
+        assert u1.hit_h_user == 164.0
+        ui_put(uh, move u1)
+        // Dragging far past either end stops where neither list is squeezed out.
+        ui.dispatch_with(mut w, mut app, folio.Msg.HitGrow { dy: 0.0 - 5000.0 }, folio.draw, folio.on)
+        // The ceiling is the smaller of `HIT_H_MAX` and 72% of the window: 288pt of a 400pt one.
+        let u2 = ui_state(uh)
+        assert u2.hit_h_user == 400.0 * 0.72
+        ui_put(uh, move u2)
+        ui.dispatch_with(mut w, mut app, folio.Msg.HitGrow { dy: 5000.0 }, folio.draw, folio.on)
+        let u3 = ui_state(uh)
+        assert u3.hit_h_user == folio.HIT_H_MIN
+        ui_put(uh, move u3)
+        close_app(h, uh)
+    }
+}
+
+/// A scratch tree for the open dialog's browser: two directories and a file.
+priv fn scratch_tree() -> str needs { std.os.Libc } {
+    let root = "/tmp/folio_browser_test"
+    let _ = try { std.os.remove_all(root)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+    let _ = try { std.os.mkdir(root, 448u32)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+    let _ = try { std.os.mkdir("$root/alpha", 448u32)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+    let _ = try { std.os.mkdir("$root/beta", 448u32)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+    // A dot-entry, which the listing hides the way a file manager does.
+    let _ = try { std.os.mkdir("$root/.hidden", 448u32)?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+    let fd = try { std.os.open("$root/notes.txt", std.os.O_WRONLY | std.os.O_CREAT, 420u32)? } catch { std.os.Errno { .. } => return root }
+    let _ = try { std.os.write_all(fd, "hello\n")?; 1u64 } catch { std.os.Errno { .. } => 0u64 }
+    std.os.close_quiet(move fd)
+    root
+}
+
+test "the open dialog lists a directory, descends into it, and opens a file" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let root = scratch_tree()
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        // Point the browser at the scratch tree, then draw so the listing is what we listed.
+        let u0 = ui_state(uh)
+        folio.browse_to(mut u0, root)
+        ui_put(uh, move u0)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let u1 = ui_state(uh)
+        // Directories first, then files, each by name; the tree holds two dirs and one file, and
+        // the dot-entry stays out of the listing.
+        assert u1.open_names.len() == 3u64
+        assert u1.open_names[0] == "alpha"
+        assert u1.open_names[1] == "beta"
+        assert u1.open_names[2] == "notes.txt"
+        assert u1.open_kinds[0] == 1u64
+        assert u1.open_kinds[2] == 0u64
+        ui_put(uh, move u1)
+        // Entering the first directory shows the listing of that directory.
+        ui.dispatch_with(mut w, mut app, folio.Msg.OpenPick { ix: 0u64 }, folio.draw, folio.on)
+        let u2 = ui_state(uh)
+        assert u2.open_dir == "${root}/alpha"
+        ui_put(uh, move u2)
+        // Going up returns to the parent.
+        ui.dispatch_with(mut w, mut app, folio.Msg.OpenUp, folio.draw, folio.on)
+        let u3 = ui_state(uh)
+        assert u3.open_dir == root
+        ui_put(uh, move u3)
+        close_app(h, uh)
+    }
+}
+
+test "clicking a file in the browser loads it into the viewer" {
+    provide { std.os.Libc, ui.WindowHost } {
+        let root = scratch_tree()
+        let (app, h, uh) = open_app(sample_log())
+        let shell = ui.FakeShell {}
+        let w = scene()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        ui.dispatch_with(mut w, mut app, folio.Msg.OpenDialog, folio.draw, folio.on)
+        let u0 = ui_state(uh)
+        folio.browse_to(mut u0, root)
+        ui_put(uh, move u0)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, folio.draw)
+        let u1 = ui_state(uh)
+        assert u1.overlay == 3u64
+        ui_put(uh, move u1)
+        // Row 2 is `notes.txt`: picking it closes the dialog and loads the file.
+        ui.dispatch_with(mut w, mut app, folio.Msg.OpenPick { ix: 2u64 }, folio.draw, folio.on)
+        let d = inspect(h)
+        assert folio.Doc.line_count(d) == 1u64
+        assert d.path == "${root}/notes.txt"
+        put_back(h, move d)
+        let u2 = ui_state(uh)
+        assert u2.overlay == 0u64
+        ui_put(uh, move u2)
         close_app(h, uh)
     }
 }

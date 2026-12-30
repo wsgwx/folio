@@ -22,6 +22,15 @@ priv const MENU_MIN_W: f32 = 42.0
 priv const SEARCH_H: f32 = 34.0
 priv const STATUS_H: f32 = 18.0
 priv const HDR_H: f32 = 18.0
+/// Match panel height limits: `HIT_H_MIN` so a row and its header still show, `HIT_H_MAX` or a
+/// share of the window so the log keeps most of the screen. `HIT_H_DEF` is the default share.
+pub const HIT_H_MIN: f32 = 54.0
+pub const HIT_H_MAX: f32 = 520.0
+priv const HIT_H_SHARE: f32 = 0.72
+/// Height of the grip strip between the log list and the match panel.
+priv const DIVIDER_H: f32 = 8.0
+/// Rows the open dialog's directory listing shows at once.
+priv const OPEN_ROWS: f32 = 9.0
 /// Gap between the line-number gutter and the line text.
 priv const GUT_GAP: f32 = 10.0
 /// Invisible grab strips along the window's right and bottom edges, for a self-resizing window
@@ -147,7 +156,7 @@ struct Ui {
     overlay: u64 = 0u64
     /// Index of the open menu while `overlay == 1`.
     menu: u64 = 0u64
-    /// Text typed into the open-file dialog.
+    /// Text typed into the open-file dialog's path field.
     open_text: str = ""
     /// Last thing the user was told, shown in the status line until the next action.
     note: str = ""
@@ -191,6 +200,28 @@ struct Ui {
     log_y: f32 = 0.0
     cell_w: f32 = 0.0
     gut_w: f32 = 0.0
+    /// True while a pointer drag in the match panel is extending its selection.
+    hit_drag: bool = false
+    /// Which view holds the keyboard-ish focus for Copy: 0 the log view, 1 the match panel.
+    /// Set by the last pointer press in either one.
+    focus_panel: u64 = 0u64
+    /// The match panel's height when the user dragged the divider, in points; `0` = not set, so
+    /// the default share of the window is used.
+    hit_h_start: f32 = 0.0
+    hit_h_user: f32 = 0.0
+    /// Height of the match panel at the last draw, so a divider drag can tell where it started.
+    hit_h_last: f32 = 0.0
+    /// Directory the open dialog is browsing, and its listing, filled when the dialog opens.
+    open_dir: str = ""
+    open_names: Vec<str> = []
+    open_kinds: Vec<u64> = []
+    open_sel: u64 = u64.MAX
+    /// Gutter width the match panel drew its line numbers in, so a click maps to a text column.
+    hit_lw: f32 = 0.0
+    /// Where the open dialog starts when the viewed file names no directory: `$HOME` captured at
+    /// startup, because reading the environment needs a service the message handler does not hold.
+    home: str = ""
+    open_scroll: f32 = 0.0
 }
 
 /// UI state: the handles of the boxed document and UI state, plus the window host handle used for
@@ -216,6 +247,19 @@ enum Msg {
     Sel { line: u64, col: u64, extend: bool, clicks: u32 }
     /// The pointer let go of the log, ending a drag selection.
     SelEnd
+    /// The pointer selected in the match panel: `hit` is the hit row, `col` the display column
+    /// inside the row's text. `clicks` 2 takes the word, 1 sets/drags a character range.
+    HitSel { hit: u64, col: u64, extend: bool, clicks: u32 }
+    /// The pointer let go of the match panel.
+    HitSelEnd
+    /// The divider between the log and the match panel was dragged by `dy` points.
+    HitGrow { dy: f32 }
+    /// The directory browser in the open dialog: enter row `ix` (a directory descends, a file
+    /// opens), or go back up to the parent.
+    OpenPick { ix: u64 }
+    OpenUp
+    /// The wheel turned over the directory listing.
+    OpenWheel { dy: f32 }
     /// The log view gained or lost keyboard focus.
     EdFocus { on: bool }
     /// IME composition text (empty clears it).
@@ -315,17 +359,28 @@ fn fmt_u64(mut buf: [u8], n: u64) -> str {
     std.text.from_utf8_lossy(buf[0u64..k])
 }
 
-/// Height of the match panel: about a quarter of the window, clamped so it never crowds the log.
-fn hits_h(vp_h: f32) -> f32 {
-    let want = vp_h * 0.26
-    if want < 54.0 { 54.0 } else if want > 220.0 { 220.0 } else { want }
+/// Height of the match panel: the user's dragged height when set, otherwise about a quarter of
+/// the window. Both are clamped so the panel never crowds the log off the screen.
+fn hits_h(vp_h: f32, user: f32) -> f32 {
+    let want = if user > 0.0 { user } else { clamp_hh(vp_h, vp_h * 0.26) }
+    clamp_hh(vp_h, want)
+}
+
+/// Keeps the match panel between `HIT_H_MIN` and `HIT_H_MAX` of the window, so neither list can
+/// be squeezed out by a drag or by a very short window.
+fn clamp_hh(vp_h: f32, want: f32) -> f32 {
+    let hi = vp_h * HIT_H_SHARE
+    let hi2 = if hi < HIT_H_MAX { hi } else { HIT_H_MAX }
+    let floor = if HIT_H_MIN > hi2 { hi2 } else { HIT_H_MIN }
+    if want < floor { floor } else if want > hi2 { hi2 } else { want }
 }
 
 /// Height left for the log list once the menu bar, search row, match panel and status line took
+/// Height left for the log list once the menu bar, search row, match panel and status line took
 /// their share of the window.
 fn log_h(vp_h: f32, hh: f32) -> f32 {
-    // root pad (2 * 8) + four gaps + menu + search + status.
-    let chrome = ROOT_PAD * 2.0 + GAP * 4.0 + MENU_H + SEARCH_H + STATUS_H + hh
+    // root pad (2 * 8) + five gaps + menu + search + divider + status + the match panel.
+    let chrome = ROOT_PAD * 2.0 + GAP * 5.0 + MENU_H + SEARCH_H + DIVIDER_H + STATUS_H + hh
     let h = vp_h - chrome
     if h < 40.0 { 40.0 } else { h }
 }
@@ -364,7 +419,8 @@ fn draw_doc(mut v: ui.View<Msg>, mut d: Doc, mut u: Ui) {
     u.vp_w = vp.w
     u.vp_h = vp.h
     if u.fs { u.fs_w = vp.w; u.fs_h = vp.h }
-    let hh = hits_h(vp.h)
+    let hh = hits_h(vp.h, u.hit_h_user)
+    u.hit_h_last = hh
     let lh = log_h(vp.h, hh)
     let hit_list_h = if hh > HDR_H + GAP { hh - HDR_H - GAP } else { 1.0 }
 
@@ -383,7 +439,8 @@ fn draw_doc(mut v: ui.View<Msg>, mut d: Doc, mut u: Ui) {
     draw_menubar(mut v, u, p, font)
     draw_log(mut v, d, mut u, p, font, num_font, cw, vp.w - ROOT_PAD * 2.0, lh)
     draw_search(mut v, d, p, font)
-    draw_hits(mut v, d, u, p, font, num_font, cw, vp.w - ROOT_PAD * 2.0, hh, hit_list_h)
+    draw_divider(mut v, mut u, p, vp.w - ROOT_PAD * 2.0)
+    draw_hits(mut v, d, mut u, p, font, num_font, cw, vp.w - ROOT_PAD * 2.0, hh, hit_list_h)
     draw_status(mut v, d, u, p, font)
     v.end(move col)
     draw_keys(mut v)
@@ -868,8 +925,33 @@ fn draw_search(mut v: ui.View<Msg>, d: Doc, p: Pal, font: ui.Font) {
     v.button_box("copy", "复制", ui.Sizing.Hug, ui.Sizing.Fill, bst, Msg.Copy)
     v.end(move row)
 }
+/// The drag strip between the log list and the match panel. A drag on it moves the split: the
+/// grip is 8pt tall with a short 3pt handle line drawn in the middle so it reads as draggable.
+fn draw_divider(mut v: ui.View<Msg>, mut u: Ui, p: Pal, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let g = v.open_row("hit_split", ui.Box {
+        w: .Fill, h: .Fixed { pt: DIVIDER_H }, justify: .Center, align: .Center, style: st
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(c(p.border, 1.0)), radius: 1.5 })
+    v.rect("hit_split_bar", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 3.0 }, style: bar_st })
+    v.on_input { move ev => match ev.kind {
+        .Move => .Send(Msg.GripHover { kind: 4u32 }),
+        .Leave => .Send(Msg.GripHover { kind: 0u32 }),
+        _ => .Pass
+    } }
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        match ev.kind {
+            ui.DragKind.Start => Option.Some(Msg.HitGrow { dy: 0.0 })
+            ui.DragKind.Move => Option.Some(Msg.HitGrow { dy: ev.dy }),
+            _ => Option.None
+        }
+    })
+    let _ = w
+    let _ = u
+    v.end(move g)
+}
 
-fn draw_hits(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font, num_font: ui.Font,
+fn draw_hits(mut v: ui.View<Msg>, d: Doc, mut u: Ui, p: Pal, font: ui.Font, num_font: ui.Font,
              cw: f32, list_w: f32, hh: f32, list_h: f32) {
     let box_st = v.style(ui.Style {
         bg: .Some(c(p.surface, 1.0))
@@ -888,19 +970,31 @@ fn draw_hits(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font, num_font
     let at = ui.ListAt { first, end, anchor: first, top, sticky: Option.None, count: hits }
     let lst = v.style(ui.Style { bg: .Some(c(p.surface, 1.0)), clip_children: true, radius: 4.0 })
     let sel = c(p.sel, 0.28)
+    let sel_bg = c(p.cur, 1.0)
     let ink = c(p.text, 1.0)
     let acc = c(p.accent, 1.0)
     let lw = gutter_w(Doc.line_count(d), cw)
+    u.hit_lw = lw
     let gl = v.open_list("hitlist", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: lst }, at)
     for r in first..end {
         let line = d.hits[r]
         let g = v.open_stack_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: rh } })
-        v.on_click(Msg.Jump { hit: r })
         if r == d.sel {
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect.new(0.0, 0.0, list_w, rh)
                 fill: sel
             })
+        }
+        let (on, c0, c1, cont) = Doc.hit_sel_cols(d, line)
+        if on {
+            let x0 = lw + c0.to_f32() * cw
+            let x1 = if cont { list_w } else { lw + c1.to_f32() * cw }
+            if x1 > x0 {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(x0, 0.0, x1 - x0, rh)
+                    fill: sel_bg
+                })
+            }
         }
         let nbuf: [u8; 24] = [0; 24]
         let ns = fmt_u64(mut nbuf, line + 1u64)
@@ -922,10 +1016,35 @@ fn draw_hits(mut v: ui.View<Msg>, d: Doc, u: Ui, p: Pal, font: ui.Font, num_font
     }
     v.end(move gl)
     v.on_input { move ev => match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { .Pass } else {
+                let (hit, col) = hit_at(ev.x, ev.y, first, top, rh, hits, list_h, lw, cw)
+                .Send(Msg.HitSel { hit, col, extend: ev.mods.shift, clicks })
+            }
+        }
+        .Move => {
+            if zoom_wheel(ev) || !u.hit_drag { .Pass } else {
+                let (hit, col) = hit_at(ev.x, ev.y, first, top, rh, hits, list_h, lw, cw)
+                .Send(Msg.HitSel { hit, col, extend: true, clicks: 0u32 })
+            }
+        }
+        .Up { .. } => .Send(Msg.HitSelEnd),
+        .Cancel => .Send(Msg.HitSelEnd),
         .Wheel { dy, .. } => if zoom_wheel(ev) { .Send(Msg.ZoomWheel { dy: 0.0 - dy }) } else { .Send(Msg.HitWheel { dy }) }
         _ => .Pass
     } }
     v.end(move box)
+}
+
+/// Where a pointer sits inside the match panel: the hit row and the display column inside that
+/// row's text (past the line-number gutter).
+fn hit_at(x: f32, y: f32, first: u64, top: f32, rh: f32, hits: u64, list_h: f32, lw: f32,
+          cw: f32) -> (u64, u64) {
+    let hit = log_line_at(y, first, top, rh, hits, list_h)
+    if cw <= 0.0 { return (hit, 0u64) }
+    let rel = x - lw
+    let col = if rel <= 0.0 { 0u64 } else { (rel / cw).to_i64().to_u64() }
+    (hit, col)
 }
 
 fn hit_header(d: Doc) -> str {
@@ -1170,9 +1289,10 @@ fn draw_settings(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
 }
 
 fn draw_open_dialog(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
-    let (wrap, card) = centered_card(mut v, p, 560.0)
+    let cw = v.measure_text("0000000000", font) / 10.0
+    let (wrap, card) = centered_card(mut v, p, 620.0)
     let title = v.style(ui.Style { color: .Some(c(p.text, 1.0)), font: ui.Font.sized(u.font_pt + 2.0, ui.FACE_BOLD) })
-    v.text_box("otitle", "打开日志文件", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 26.0 }, title)
+    v.text_box("otitle", "打开文件", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 26.0 }, title)
     let st = v.style(ui.Style {
         bg: .Some(c(p.bg, 1.0))
         border_w: 1.0
@@ -1182,19 +1302,116 @@ fn draw_open_dialog(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
         color: .Some(c(p.text, 1.0))
         font
     })
-    v.field("path", "/path/to/file.log", u.open_text.clone(), ui.FieldSpec {
+    let pow = v.open_row("opath", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: GAP })
+    v.field("path", "路径", u.open_text.clone(), ui.FieldSpec {
         h: ui.Sizing.Fixed { pt: 30.0 }
         style: st
         font: Option.Some(font)
     }, |move text| Msg.OpenText { text: move text })
-    let row = v.open_row("orow", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: GAP })
     let bst = chip_style(mut v, p, font, false)
+    v.button_box("oup", "上级", ui.Sizing.Hug, ui.Sizing.Fill, bst, Msg.OpenUp)
+    v.end(move pow)
+    // Where the browser is standing: the directory the listing below belongs to.
+    let dir_st = v.style(ui.Style { color: .Some(c(p.muted, 1.0)), font, skip_text_measure: true })
+    v.text_box("odir", u.open_dir.clone(), ui.Sizing.Fill, ui.Sizing.Fixed { pt: 16.0 }, dir_st)
+    let rh = row_h(u.font_pt)
+    let list_h = rh * OPEN_ROWS
+    let n = u.open_names.len()
+    let (first, end, top) = list_window(u.open_scroll, n, rh, list_h)
+    let at = ui.ListAt { first, end, anchor: first, top, sticky: Option.None, count: n }
+    let lst = v.style(ui.Style {
+        bg: .Some(c(p.bg, 1.0))
+        border_w: 1.0
+        border: .Some(c(p.border, 1.0))
+        radius: 6.0
+        clip_children: true
+    })
+    let hl = c(p.cur, 1.0)
+    let ink = c(p.text, 1.0)
+    let acc = c(p.accent, 1.0)
+    let gl = v.open_list("olist", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, style: lst }, at)
+    for r in first..end {
+        let g = v.open_stack_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: rh } })
+        if r == u.open_sel {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 600.0, rh), fill: hl })
+        }
+        v.on_click(Msg.OpenPick { ix: r })
+        let name = u.open_names[r].clone()
+        let is_dir = u.open_kinds[r] == 1u64
+        let txt = if is_dir { std.text.concat(name, "/") } else { name }
+        let lw = col_of(txt, txt.len()).to_f32() * cw + 18.0
+        let _ = v.paint_text(txt, ui.PaintText {
+            at: ui.Rect.new(8.0, 0.0, lw, rh)
+            color: if is_dir { acc } else { ink }
+            font
+        })
+        v.end(move g)
+    }
+    v.end(move gl)
+    v.on_input { move ev => match ev.kind {
+        .Wheel { dy, .. } => .Send(Msg.OpenWheel { dy }),
+        _ => .Pass
+    } }
+    let row = v.open_row("orow", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: GAP })
     v.button_box("ocancel", "取消", ui.Sizing.Fill, ui.Sizing.Fill, bst, Msg.CloseOverlay)
     v.button_box("ook", "打开", ui.Sizing.Fill, ui.Sizing.Fill, bst, Msg.OpenCommit)
     v.end(move row)
     v.end(move card)
     v.end(move wrap)
 }
+
+/// Lists `dir` into the open dialog's fields: directories first, then files, each sorted by name.
+/// An unreadable directory leaves an empty listing rather than failing, so the dialog still shows
+/// its path field and the buttons.
+pub fn load_dir(mut u: Ui, dir: str) needs { std.os.Libc } {
+    let names: Vec<str> = []
+    let kinds: Vec<u64> = []
+    let dd = try { std.os.DirFd.open_dir(dir)? } catch {
+        std.os.Errno { .. } => {
+            u.open_names = names
+            u.open_kinds = kinds
+            return ()
+        }
+    }
+    let entries = try { std.os.DirFd.list_dir(dd)? } catch {
+        std.os.Errno { .. } => {
+            std.os.DirFd.close_quiet(move dd)
+            u.open_names = names
+            u.open_kinds = kinds
+            return ()
+        }
+    }
+    std.os.DirFd.close_quiet(move dd)
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for e in entries {
+        // Dot-entries stay out of the listing (the way a file manager hides them); the path field
+        // above still reaches one when it is typed in.
+        if e.name.len() > 0u64 && e.name.byte(0u64) == 46u8 { continue }
+        if e.kind is std.sys.FileKind.Dir { dirs.push(e.name.clone()) } else { files.push(e.name.clone()) }
+    }
+    dirs.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    files.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    for nm in dirs {
+        names.push(nm.clone())
+        kinds.push(1u64)
+    }
+    for nm in files {
+        names.push(nm.clone())
+        kinds.push(0u64)
+    }
+    u.open_names = names
+    u.open_kinds = kinds
+}
+
+/// Points the browser at `dir` and reloads its listing.
+pub fn browse_to(mut u: Ui, dir: str) needs { std.os.Libc } {
+    u.open_dir = dir.clone()
+    load_dir(mut u, dir)
+    u.open_scroll = 0.0
+    u.open_sel = std.u64.MAX
+}
+
 
 fn draw_about(mut v: ui.View<Msg>, u: Ui, p: Pal, font: ui.Font) {
     let (wrap, card) = centered_card(mut v, p, 520.0)
@@ -1322,6 +1539,7 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             d.scroll = clamp_scroll(if end { far } else { 0.0 }, Doc.line_count(d), rh, d.vh)
         }
         .Sel { line, col, extend, clicks } => {
+            u.focus_panel = 0u64
             if clicks == 2u32 {
                 let off = Doc.offset_at(d, line, col)
                 let (lo, hi) = Doc.word_at(d, off)
@@ -1341,6 +1559,36 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             if clicks > 0u32 { u.dragging = clicks == 1u32 }
         }
         .SelEnd => { u.dragging = false }
+        .HitSel { hit, col, extend, clicks } => {
+            u.focus_panel = 1u64
+            if clicks == 2u32 {
+                let (lo, hi) = Doc.hit_word_at(d, hit, col)
+                Doc.select_hit_bytes(mut d, lo, hi)
+            } else if clicks == 3u32 {
+                if hit < Doc.hit_count(d) {
+                    let line = Doc.hit_line(d, hit)
+                    let (lo, hi) = Doc.hit_line_bounds(d, line)
+                    Doc.select_hit_bytes(mut d, lo, hi)
+                }
+            } else {
+                let off = Doc.hit_offset_at(d, hit, col)
+                if extend {
+                    if d.h_anchor == std.u64.MAX { d.h_anchor = if d.h_caret == std.u64.MAX { off } else { d.h_caret } }
+                } else {
+                    d.h_anchor = off
+                }
+                d.h_caret = off
+            }
+            // A plain click still jumps the log to that hit, the way clicking a row used to.
+            if clicks == 1u32 && !extend && hit < Doc.hit_count(d) {
+                let jl = Doc.hit_line(d, hit)
+                let lf = if jl > 2u64 { jl - 2u64 } else { 0u64 }
+                d.scroll = clamp_scroll(lf.to_f32() * row_h(u.font_pt), Doc.line_count(d), row_h(u.font_pt), d.vh)
+                d.sel = hit
+            }
+            if clicks > 0u32 { u.hit_drag = clicks == 1u32 }
+        }
+        .HitSelEnd => { u.hit_drag = false }
         .EdFocus { on } => {
             u.ed_focus = on
             if !on { u.preedit = "" }
@@ -1446,10 +1694,45 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
         .CloseOverlay => { u.overlay = 0u64 }
         .OpenDialog => {
             u.overlay = 3u64
-            if u.open_text.len() == 0u64 { u.open_text = d.path.clone() }
+            // Start where the file being viewed lives, else the user's home directory.
+            let start: str = match std.path.parent_view(d.path) {
+                .Some(pp) => std.text.concat(pp, "")
+                .None => if u.home.len() > 0u64 { u.home.clone() } else { "/" }
+            }
+            let start2: str = if d.path.len() == 0u64 {
+                if u.home.len() > 0u64 { u.home.clone() } else { "/" }
+            } else { start }
+            browse_to(mut u, start2)
+            u.open_text = d.path.clone()
             cmds.focus(ui.key("root").child("path"))
         }
         .OpenText { text } => { u.open_text = text }
+        .OpenUp => {
+            let up: str = match std.path.parent_view(u.open_dir) {
+                .Some(pp) => std.text.concat(pp, "")
+                .None => u.open_dir.clone()
+            }
+            browse_to(mut u, up)
+        }
+        .OpenPick { ix } => {
+            if ix < u.open_names.len() {
+                u.open_sel = ix
+                let nm = u.open_names[ix].clone()
+                if u.open_kinds[ix] == 1u64 {
+                    let sub = std.path.join(u.open_dir, nm)
+                    browse_to(mut u, sub)
+                } else {
+                    let full = std.path.join(u.open_dir, nm)
+                    u.open_text = full.clone()
+                    u.overlay = 0u64
+                    reload = Option.Some(full)
+                }
+            }
+        }
+        .OpenWheel { dy } => {
+            let rh = row_h(u.font_pt)
+            u.open_scroll = clamp_scroll(u.open_scroll + dy, u.open_names.len(), rh, rh * OPEN_ROWS)
+        }
         .OpenCommit => {
             u.overlay = 0u64
             if u.open_text.len() > 0u64 { reload = Option.Some(u.open_text.clone()) }
@@ -1460,7 +1743,15 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
         }
         .Copy => {
             u.overlay = 0u64
-            let text = Doc.selected_text(d)
+            // Ctrl+C takes whichever view holds the last press, so a drag in the match panel
+            // copies that fragment and a selection in the log keeps copying the log.
+            let text = if u.focus_panel == 1u64 && Doc.hit_has_selection(d) {
+                Doc.hit_selected_text(d)
+            } else if Doc.has_selection(d) {
+                Doc.selected_text(d)
+            } else {
+                Doc.hit_selected_text(d)
+            }
             if text.len() > 0u64 {
                 if ui.engine.host_clipboard_write(host, text) {
                     u.note = note_of("已复制 ", line_count_of(text))
@@ -1497,6 +1788,7 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
             u.overlay = 0u64
             d.anchor = std.u64.MAX
             d.caret = std.u64.MAX
+            Doc.clear_hit_selection(mut d)
         }
         .Settings => { u.overlay = 2u64 }
         .About => { u.overlay = 4u64 }
@@ -1526,6 +1818,13 @@ fn on_msg(mut d: Doc, mut u: Ui, host: u64, move msg: Msg, move cmds: ui.Cmds<Ms
                 u.cursor = kind
                 let _ = ui.WindowHost.set_cursor(host, kind)
             }
+        }
+        .HitGrow { dy } => {
+            // `dy` is measured from the press, so the height the drag started from is the base.
+            // A press reports `dy == 0`; that is where the base is latched.
+            if dy == 0.0 || u.hit_h_start == 0.0 { u.hit_h_start = u.hit_h_last }
+            let want = u.hit_h_start - dy
+            u.hit_h_user = clamp_hh(u.vp_h, want)
         }
     }
     sync_ime(mut u, d, host)
@@ -1743,12 +2042,35 @@ pub fn main() -> u8 {
             theme: a.theme
             font_ix: a.font
             font_pt: a.pt
+            home: match std.sys.Env.var("HOME") {
+                .Some(v) => v.clone()
+                .None => ""
+            }
         }) {
             .Ok(handle) => handle
             .Err(_) => {
                 let _ = Doc.close(move_doc_empty());
                 return 1u8
             }
+        }
+        // `--panel open` sets the overlay directly, without going through the OpenDialog message,
+        // so the browser's listing has to be filled in here for a screenshot to show it.
+        if a.panel == 3u64 {
+            let ub: Ui = std.hot.box_take<Ui>(uh)
+            let dir = if a.path.len() > 0u64 {
+                match std.path.parent_view(a.path) {
+                    .Some(pp) => std.text.concat(pp, "")
+                    .None => "/"
+                }
+            } else {
+                match std.sys.Env.var("HOME") {
+                    .Some(v) => v.clone()
+                    .None => "/"
+                }
+            }
+            ub.open_text = a.path.clone()
+            browse_to(mut ub, dir)
+            std.hot.box_put<Ui>(uh, move ub)
         }
         let win_w = if a.w > 0.0 { a.w } else { 1100.0 }
         let win_h = if a.h > 0.0 { a.h } else { 720.0 }

@@ -305,3 +305,52 @@ test "a save round-trips through the filesystem" {
         let _ = (try std.os.remove_all(dir)).ok()
     }
 }
+
+test "the match panel's selection is independent of the log view's" {
+    let d = doc_of("alpha ERROR one\nbeta ERROR two\n")
+    folio.Doc.start_search(mut d, "ERROR", true)
+    while folio.Doc.search_step(mut d) {}
+    assert folio.Doc.hit_count(d) == 2u64
+    // What a click on hit 1 past the word "ERROR" points at.
+    let off = folio.Doc.hit_offset_at(d, 1u64, 5u64)
+    // Line 1 starts past "alpha ERROR one\n" (16 bytes), so column 5 is byte 21.
+    assert off == 21u64
+    // Select the word ERROR on that hit with a double click.
+    let (lo, hi) = folio.Doc.hit_word_at(d, 1u64, 6u64)
+    folio.Doc.select_hit_bytes(mut d, lo, hi)
+    assert folio.Doc.hit_has_selection(d)
+    assert folio.Doc.hit_selected_text(d) == "ERROR"
+    // The log view's own selection is untouched, and selecting in the log leaves the panel's.
+    assert !folio.Doc.has_selection(d)
+    folio.Doc.select_bytes(mut d, 0u64, 5u64)
+    assert folio.Doc.hit_selected_text(d) == "ERROR"
+    assert folio.Doc.selected_text(d) == "alpha"
+    // The panel's columns map onto the line it selected, and nowhere else.
+    let (on0, c0a, c1a, _k) = folio.Doc.hit_sel_cols(d, 0u64)
+    assert !on0
+    let (on1, c0b, c1b, _k2) = folio.Doc.hit_sel_cols(d, 1u64)
+    assert on1
+    assert c0b == 5u64 && c1b == 10u64
+    let _ = c0a
+    let _ = c1a
+    folio.Doc.clear_hit_selection(mut d)
+    assert !folio.Doc.hit_has_selection(d)
+    assert folio.Doc.hit_selected_text(d) == ""
+    done(move d)
+}
+
+test "a byte range maps to columns and text for any range" {
+    let d = doc_of("hello world\nsecond line\n")
+    let (on, c0, c1, cont) = folio.Doc.range_cols(d, 6u64, 11u64, 0u64)
+    assert on && c0 == 6u64 && c1 == 11u64 && !cont
+    assert folio.Doc.range_text(d, 6u64, 11u64) == "world"
+    // A range that runs past the line's end reports `cont` and stops at the line.
+    let (on2, c0b, c1b, cont2) = folio.Doc.range_cols(d, 6u64, 20u64, 0u64)
+    assert on2 && cont2 && c0b == 6u64 && c1b == 11u64
+    // A range on another line is not on this one.
+    let (on3, _a, _b, _c) = folio.Doc.range_cols(d, 6u64, 11u64, 1u64)
+    assert !on3
+    // Nothing selected: the range is empty and covers no line.
+    assert folio.Doc.range_text(d, std.u64.MAX, 5u64) == ""
+    done(move d)
+}

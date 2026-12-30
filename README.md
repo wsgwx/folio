@@ -21,7 +21,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC="$HOME/.local/blood-tools/bin/wgpu-clang"   # clang + wgpu-native for pkg/ui
 
 blood check                       # type/ownership check
-blood test                        # 40 tests, no GPU or window needed
+blood test                        # 51 tests, no GPU or window needed
 blood lint                        # 0 findings
 blood build folio.main -o ./folio
 
@@ -65,7 +65,19 @@ The layout is kate-like, top to bottom: **menu bar**, **log view**, **search fie
   log from the search row; `复制` copies the selected lines.
 - **Match panel**: one row per *line* that contains the query, with the line number and the
   line's text. Click a row to scroll the log to that line and select it. The panel scrolls on
-  its own wheel. Its header reads `200 个匹配` (`(已达上限)` once the 200 000 cap is hit).
+  its own wheel, and its own character-level selection works the same way as the log's: drag to
+  select a fragment of a hit line, double click for the word, triple click for the whole line,
+  `Ctrl+C` copies exactly what is selected there (a selection in the panel is kept apart from the
+  log's, so the two never move one another; the last press decides which one `Ctrl+C` takes).
+  `Edit → Copy all matches` copies every hit line. Its header reads `200 个匹配` (`(已达上限)`
+  once the 200 000 cap is hit). The grip strip between the log and the panel drags the split up
+  and down, so the panel can be sized to the log you are reading; both ends are clamped
+  (54 pt minimum, at most 520 pt or 72% of the window).
+- **Opening a file**: `文件 → 打开…` opens a built-in file browser (pure Blood: `std.os.DirFd`
+  lists the directory, no external dialog program). It starts in the directory of the file you
+  are viewing (or `$HOME`), lists directories first then files, both sorted by name, with
+  dot-entries hidden. Click a directory to enter it, `上级` to go back up, click a file to open
+  it; the path field above still accepts a typed path so a hidden directory is reachable too.
 - **Highlighting**: a hit line gets a faint full-width band and the log text turns bright;
   every occurrence of the query inside a line gets an amber mark sized to the characters it
   covers (counted in display columns, so UTF-8 text such as `处理完成` lines up).
@@ -118,6 +130,7 @@ The layout is kate-like, top to bottom: **menu bar**, **log view**, **search fie
 | Drag the empty menu bar | Move the window. |
 | `−` / `□` / `✕` at the top right | Minimize / maximize-restore / close. |
 | Drag / Shift+click | Select any character range. |
+| Drag the divider | Resize the match panel up or down. |
 | Double / triple click | Select the word / the whole line. |
 
 `F11`, or 视图 → 全屏, toggles full screen. Leaving full screen asks for

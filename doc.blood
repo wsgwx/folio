@@ -45,6 +45,10 @@ pub struct Doc {
     /// The caret: where typing goes and the moving end of the selection. Always a byte offset in
     /// the text; `u64.MAX` only on a document nobody has placed a caret in yet.
     caret: u64 = std.u64.MAX
+    /// The match panel's own byte selection, kept apart from the log view's so dragging in one
+    /// place never moves the other. Both ends `u64.MAX` when the panel has nothing selected.
+    h_anchor: u64 = std.u64.MAX
+    h_caret: u64 = std.u64.MAX
     /// Owned copy of the bytes once the user changed something. Empty while the document is still
     /// being read straight out of the mapping, which is what keeps opening a huge log instant.
     edit: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -559,6 +563,21 @@ pub fn Doc.caret_page(mut d: Doc, way: Way, rows: u64, shift: bool) {
 /// `(false, 0, 0, false)` when the selection is elsewhere.
 pub fn Doc.sel_cols(d: Doc, r: u64) -> (bool, u64, u64, bool) {
     let (a, b) = Doc.selection(d)
+    Doc.range_cols(d, a, b, r)
+}
+
+/// The text of the byte range `[lo, hi)`, clamped to the document. Empty when nothing is there.
+pub fn Doc.range_text(d: Doc, lo: u64, hi: u64) -> str {
+    if lo == std.u64.MAX || hi <= lo { return "" }
+    let raw: [u8] = if d.editing { d.edit.view_of() } else { d.map.view_of() }
+    let end = if hi > raw.len { raw.len } else { hi }
+    if end <= lo { return "" }
+    std.text.from_utf8_lossy(raw[lo..end])
+}
+
+/// `Doc.range_cols` answers the same question as `Doc.sel_cols` for any byte range, so the match
+/// panel can select its own text without borrowing the log view's selection.
+pub fn Doc.range_cols(d: Doc, a: u64, b: u64, r: u64) -> (bool, u64, u64, bool) {
     if a == std.u64.MAX || b <= a { return (false, 0u64, 0u64, false) }
     let (span_lo, span_hi) = Doc.line_span(d, r)
     if b <= span_lo || a >= span_hi { return (false, 0u64, 0u64, false) }
@@ -571,7 +590,6 @@ pub fn Doc.sel_cols(d: Doc, r: u64) -> (bool, u64, u64, bool) {
     let c1 = if e <= lo { 0u64 } else { col_of(line, e - lo) }
     (true, c0, c1, b > hi)
 }
-
 /// Whether `b` belongs to a word: ASCII letters, digits, `_`, and any non-ASCII byte.
 fn is_word_byte(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
@@ -819,4 +837,60 @@ pub fn Doc.mark_saved(mut d: Doc) {
     d.dirty = false
     d.undo.clear()
     d.redo.clear()
+}
+
+// ---------------------------------------------------------------- match panel selection
+
+/// The match panel's selected byte range, or `(u64.MAX, 0)` when it has none.
+pub fn Doc.hit_selection(d: Doc) -> (u64, u64) {
+    if d.h_anchor == std.u64.MAX || d.h_caret == std.u64.MAX { return (std.u64.MAX, 0u64) }
+    if d.h_anchor <= d.h_caret { (d.h_anchor, d.h_caret) } else { (d.h_caret, d.h_anchor) }
+}
+
+/// True when the match panel holds a non-empty selection.
+pub fn Doc.hit_has_selection(d: Doc) -> bool {
+    d.h_anchor != std.u64.MAX && d.h_caret != std.u64.MAX && d.h_anchor != d.h_caret
+}
+
+/// The match panel's selected text; empty when nothing is selected.
+pub fn Doc.hit_selected_text(d: Doc) -> str {
+    let (lo, hi) = Doc.hit_selection(d)
+    Doc.range_text(d, lo, hi)
+}
+
+/// Places the match panel's selection on `[lo, hi)`, clamped to the document.
+pub fn Doc.select_hit_bytes(mut d: Doc, lo: u64, hi: u64) {
+    let n = d.size
+    d.h_anchor = if lo > n { n } else { lo }
+    d.h_caret = if hi > n { n } else { hi }
+}
+
+/// Drops the match panel's selection.
+pub fn Doc.clear_hit_selection(mut d: Doc) {
+    d.h_anchor = std.u64.MAX
+    d.h_caret = std.u64.MAX
+}
+
+/// Display columns of the match panel's selection on line `r`, in the same shape as
+/// `Doc.sel_cols`.
+pub fn Doc.hit_sel_cols(d: Doc, r: u64) -> (bool, u64, u64, bool) {
+    let (a, b) = Doc.hit_selection(d)
+    Doc.range_cols(d, a, b, r)
+}
+
+/// Byte offset `(line, col)` of the hit panel's row: a pointer click lands on the text painted
+/// for hit index `hit` at display column `col`, and the answer is the document byte offset.
+pub fn Doc.hit_offset_at(d: Doc, hit: u64, col: u64) -> u64 {
+    if hit >= d.hits.len() { return 0u64 }
+    Doc.offset_at(d, d.hits[hit], col)
+}
+
+/// The word under a pointer in the match panel, as a byte range.
+pub fn Doc.hit_word_at(d: Doc, hit: u64, col: u64) -> (u64, u64) {
+    Doc.word_at(d, Doc.hit_offset_at(d, hit, col))
+}
+
+/// Byte bounds of the document line a hit sits on, for a triple click in the panel.
+pub fn Doc.hit_line_bounds(d: Doc, line: u64) -> (u64, u64) {
+    d.line_bounds(line)
 }
